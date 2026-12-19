@@ -108,6 +108,24 @@ func TestListenFailure(t *testing.T) {
 	}
 }
 
+// A listener handed back with an error is not served: the error is the answer.
+func TestListenErrorIsNotServedPast(t *testing.T) {
+	boom := errors.New("address in use")
+	ln := newFakeListener()
+	swap(t, &listen, func(string, ownerlisten.Options) (net.Listener, error) { return ln, boom })
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := RootCmd()
+	var out, errb safeBuf
+	cmd.SetOut(&out)
+	cmd.SetErr(&errb)
+	cmd.SetArgs([]string{"--listen", "x", "--rp", "example.org"})
+	err := cmd.ExecuteContext(ctx)
+	if !errors.Is(err, boom) || strings.Contains(out.String(), "listening") {
+		t.Fatalf("err = %v, out = %q", err, out.String())
+	}
+}
+
 func TestServesUntilContextEnds(t *testing.T) {
 	ln := newFakeListener()
 	var gotAddr string
