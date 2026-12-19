@@ -99,17 +99,8 @@ func TestFlagErrors(t *testing.T) {
 	}
 }
 
-func TestListenFailure(t *testing.T) {
-	boom := errors.New("address in use")
-	swap(t, &listen, func(string, ownerlisten.Options) (net.Listener, error) { return nil, boom })
-	_, _, err := runArgs(t, "--listen", "x", "--rp", "example.org")
-	if !errors.Is(err, boom) {
-		t.Fatalf("%v", err)
-	}
-}
-
 // A listener handed back with an error is not served: the error is the answer.
-func TestListenErrorIsNotServedPast(t *testing.T) {
+func TestListenFailure(t *testing.T) {
 	boom := errors.New("address in use")
 	ln := newFakeListener()
 	swap(t, &listen, func(string, ownerlisten.Options) (net.Listener, error) { return ln, boom })
