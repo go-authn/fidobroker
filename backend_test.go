@@ -60,7 +60,7 @@ func TestKeyBackendOpensLazilyAndReuses(t *testing.T) {
 	}
 	d.r.be.fn = func(_ context.Context, cmd byte, p []byte) ([]byte, error) { return []byte{0xA2}, nil }
 	for i := 0; i < 3; i++ {
-		out, err := kb.Do(context.Background(), CmdGetInfo, nil)
+		out, err := kb.Do(tctx(t), CmdGetInfo, nil)
 		if err != nil || len(out) != 1 || out[0] != 0xA2 {
 			t.Fatalf("%x %v", out, err)
 		}
@@ -75,13 +75,13 @@ func TestKeyBackendKeepsKeyAfterStatusError(t *testing.T) {
 	d.r.be.fn = func(context.Context, byte, []byte) ([]byte, error) {
 		return nil, &fido.StatusError{Status: 0x2E}
 	}
-	_, err := kb.Do(context.Background(), CmdGetInfo, nil)
+	_, err := kb.Do(tctx(t), CmdGetInfo, nil)
 	var se *fido.StatusError
 	if !errors.As(err, &se) || se.Status != 0x2E {
 		t.Fatalf("%v", err)
 	}
 	d.r.be.fn = nil
-	if _, err := kb.Do(context.Background(), CmdGetInfo, nil); err != nil {
+	if _, err := kb.Do(tctx(t), CmdGetInfo, nil); err != nil {
 		t.Fatal(err)
 	}
 	if d.opens.Load() != 1 {
@@ -91,17 +91,17 @@ func TestKeyBackendKeepsKeyAfterStatusError(t *testing.T) {
 
 func TestKeyBackendReopensAfterTransportFailure(t *testing.T) {
 	d, kb := newDevice(t)
-	if _, err := kb.Do(context.Background(), CmdGetInfo, nil); err != nil {
+	if _, err := kb.Do(tctx(t), CmdGetInfo, nil); err != nil {
 		t.Fatal(err)
 	}
 	d.kill()
-	if _, err := kb.Do(context.Background(), CmdGetInfo, nil); err == nil {
+	if _, err := kb.Do(tctx(t), CmdGetInfo, nil); err == nil {
 		t.Fatal("a dead key answered")
 	} else if errors.As(err, new(*fido.StatusError)) {
 		t.Fatalf("a dead connection is not a status: %v", err)
 	}
 	// The next request opens a new handle.
-	if _, err := kb.Do(context.Background(), CmdGetInfo, nil); err != nil {
+	if _, err := kb.Do(tctx(t), CmdGetInfo, nil); err != nil {
 		t.Fatal(err)
 	}
 	if d.opens.Load() != 2 {
@@ -126,7 +126,7 @@ func TestKeyBackendReopensAfterCancelledWait(t *testing.T) {
 	d.r.be.mu.Lock()
 	d.r.be.fn = nil
 	d.r.be.mu.Unlock()
-	if _, err := kb.Do(context.Background(), CmdGetInfo, nil); err != nil {
+	if _, err := kb.Do(tctx(t), CmdGetInfo, nil); err != nil {
 		t.Fatal(err)
 	}
 	if d.opens.Load() != 2 {
@@ -142,7 +142,7 @@ func TestKeyBackendOpenFailureIsRetried(t *testing.T) {
 		return nil, boom
 	}}
 	for i := 1; i <= 2; i++ {
-		if _, err := kb.Do(context.Background(), CmdGetInfo, nil); !errors.Is(err, boom) {
+		if _, err := kb.Do(tctx(t), CmdGetInfo, nil); !errors.Is(err, boom) {
 			t.Fatalf("%v", err)
 		}
 		if n != i {
@@ -159,14 +159,14 @@ func TestKeyBackendClose(t *testing.T) {
 	if err := kb.Close(); err != nil {
 		t.Fatalf("without a key: %v", err)
 	}
-	if _, err := kb.Do(context.Background(), CmdGetInfo, nil); err != nil {
+	if _, err := kb.Do(tctx(t), CmdGetInfo, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := kb.Close(); err != nil {
 		t.Fatal(err)
 	}
 	// After Close the next request opens again.
-	if _, err := kb.Do(context.Background(), CmdGetInfo, nil); err != nil {
+	if _, err := kb.Do(tctx(t), CmdGetInfo, nil); err != nil {
 		t.Fatal(err)
 	}
 	if d.opens.Load() != 2 {
@@ -189,12 +189,13 @@ func TestKeyBackendSerialises(t *testing.T) {
 		cur.Add(-1)
 		return nil, nil
 	}
+	ctx := tctx(t) // one deadline for all: they queue behind one another
 	var wg sync.WaitGroup
 	for i := 0; i < 6; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, err := kb.Do(context.Background(), CmdGetInfo, nil); err != nil {
+			if _, err := kb.Do(ctx, CmdGetInfo, nil); err != nil {
 				t.Error(err)
 			}
 		}()

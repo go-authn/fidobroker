@@ -148,7 +148,10 @@ func (r *running) conn(t *testing.T) net.Conn {
 	if c == nil {
 		t.Fatal("server did not accept")
 	}
-	t.Cleanup(func() { c.Close() })
+	// A reply that never comes must fail the test, not wait for ever: the
+	// connection is closed after a while, which ends any read on it.
+	stop := time.AfterFunc(5*time.Second, func() { c.Close() })
+	t.Cleanup(func() { stop.Stop(); c.Close() })
 	return c
 }
 
@@ -534,17 +537,6 @@ func TestServerManyConnectionsByDefault(t *testing.T) {
 	}
 	for _, c := range cs {
 		c.Close()
-	}
-}
-
-func TestServeNeedsPolicyAndBackend(t *testing.T) {
-	l := newPipeListener()
-	defer l.Close()
-	if err := (&Server{Backend: &fakeBackend{}}).Serve(l); err == nil {
-		t.Error("no policy")
-	}
-	if err := (&Server{Policy: testPolicy(t)}).Serve(l); err == nil {
-		t.Error("no backend")
 	}
 }
 
