@@ -1,0 +1,18 @@
+# Changelog
+
+All notable changes are listed here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
+[Semantic Versioning](https://semver.org/) (below v1, a breaking change bumps the
+minor version).
+
+## [Unreleased]
+
+### Added
+- Default-deny CTAP2 policy: MakeCredential and GetAssertion for allow-listed
+  relying party IDs with user verification, GetNextAssertion, GetInfo,
+  Selection, and ClientPIN getKeyAgreement and
+  getPinUvAuthTokenUsingUvWithPermissions (mc/ga only, allow-listed rpId).
+- Strict canonical CBOR decoder with committed fuzz corpora.
+- Bounded length-prefixed wire format, `Server` (on ownerlisten), `Client` and a
+  go-authn/fido `Transport` (a virtual CTAPHID device).
+- `KeyBackend` and the `fidobrokerd` command with an RP-ID allow-list.
