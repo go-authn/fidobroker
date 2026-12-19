@@ -16,3 +16,7 @@ minor version).
 - Bounded length-prefixed wire format, `Server` (on ownerlisten), `Client` and a
   go-authn/fido `Transport` (a virtual CTAPHID device).
 - `KeyBackend` and the `fidobrokerd` command with an RP-ID allow-list.
+- Windows service (go-mswin/svc v0.1.1): `install`, `uninstall`, `start`,
+  `stop`; service object reachable by Administrators and SYSTEM only; virtual
+  account by default, LocalSystem by `--account localsystem` (the virtual
+  account is untested on real hardware).

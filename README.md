@@ -101,13 +101,30 @@ time.
 
 ### Windows service
 
-The wrapper is a TODO: `fidobrokerd` runs in the foreground and the service
-wrapper (go-mswin/svc, unreleased) will be thin, with no change to the broker.
+On Windows `fidobrokerd` runs as a service through
+[go-mswin/svc](https://github.com/go-mswin/svc) v0.1.1; started from a console it
+runs in the foreground (Ctrl+C stops it). From an elevated prompt:
 
-- The service account is **unresolved**. go-mswin/svc will default to the virtual
-  account `NT SERVICE\<name>`. **Whether `NT SERVICE\<name>` passes the FIDO HID
-  access check like LocalSystem is UNTESTED.** Until it is tested, the
-  known-working fallback is **LocalSystem**, chosen explicitly.
+```
+fidobrokerd install --listen \\.\pipe\fidobroker --allow S-1-5-21-1-2-3-1001 --rp example.org
+fidobrokerd start
+fidobrokerd stop
+fidobrokerd uninstall
+```
+
+- **Rights on the service object: Administrators and SYSTEM only**
+  (`D:P(A;;GA;;;BA)(A;;GA;;;SY)`, asserted by a test). Start, stop and
+  configuration are not granted to any other account, the served user included:
+  the service starts at boot.
+- **Account.** The default is the virtual account `NT SERVICE\fidobroker`.
+  **Two things are UNTESTED on real Windows: that the virtual account can be
+  created and the service started under it, and that it passes the FIDO HID
+  access check like LocalSystem.** The documented fallback is LocalSystem,
+  chosen explicitly with `install --account localsystem`.
+- A requested stop reports exit code 0 to the Service Control Manager; an error
+  at stop is logged, not reported. Recovery restarts the service after a
+  *reported* failure only through the "non-crash failures" flag, which Windows
+  applies at the next system start; a process that dies is restarted after the recovery delay (5 s, then 30 s).
 - Run the daemon elevated when testing by hand; it warns when it is not.
 - A connection from any other account is refused by ownerlisten
   (named-pipe DACL, then a client-SID check) and logged.
@@ -128,7 +145,8 @@ wrapper (go-mswin/svc, unreleased) will be thin, with no change to the broker.
 - The listener's guarantees are those of
   [ownerlisten](https://github.com/go-authn/ownerlisten), which is not tagged yet
   (this module uses a pseudo-version until it is).
-- Whether `NT SERVICE\<name>` can open FIDO HID: **untested** (above).
+- Whether `NT SERVICE\fidobroker` can be created, started and can open FIDO
+  HID: **untested** (above); LocalSystem is the fallback.
 
 ## Development
 

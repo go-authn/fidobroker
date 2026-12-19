@@ -8,6 +8,7 @@ require (
 	github.com/go-gnulinux/fido v0.6.0
 	github.com/go-macos/fido v0.6.0
 	github.com/go-mswin/fido v0.1.1
+	github.com/go-mswin/svc v0.1.1
 	github.com/spf13/cobra v1.10.2
 )
 

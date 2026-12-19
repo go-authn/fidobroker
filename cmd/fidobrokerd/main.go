@@ -70,6 +70,9 @@ requests that obtain a token limited to those relying parties. Everything else
 	f.StringVar(&addr, "listen", "", "socket path (Unix) or pipe name \\\\.\\pipe\\NAME (Windows)")
 	f.StringVar(&allow, "allow", "", "the only account that may connect: a uid or user name (Unix), a SID (Windows); default is the account running the daemon")
 	f.StringArrayVar(&rps, "rp", nil, "relying party ID to allow, exact match (repeatable; at least one)")
+	for _, mk := range extraCommands {
+		cmd.AddCommand(mk())
+	}
 	return cmd
 }
 
@@ -86,29 +89,42 @@ func run(cmd *cobra.Command, addr, allow string, rps []string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
 	errw := cmd.ErrOrStderr()
 	logf := func(format string, a ...any) { fmt.Fprintf(errw, format+"\n", a...) }
-	if w := platformWarning(); w != "" {
-		logf("warning: %s", w)
-	}
-	ln, err := listen(addr, ownerlisten.Options{
-		Principal: allow,
-		OnRefuse:  func(err error) { logf("refused connection: %v", err) },
-	})
-	if err != nil {
-		return err
-	}
-	backend := &fidobroker.KeyBackend{Open: func(ctx context.Context) (*fido.Key, error) { return openKey(ctx) }}
-	defer backend.Close()
-	srv := &fidobroker.Server{Policy: pol, Backend: backend, Logf: logf}
+	return supervise(ctx, func(ctx context.Context, ready func()) error {
+		if w := platformWarning(); w != "" {
+			logf("warning: %s", w)
+		}
+		ln, err := listen(addr, ownerlisten.Options{
+			Principal: allow,
+			OnRefuse:  func(err error) { logf("refused connection: %v", err) },
+		})
+		if err != nil {
+			return err
+		}
+		backend := &fidobroker.KeyBackend{Open: func(ctx context.Context) (*fido.Key, error) { return openKey(ctx) }}
+		defer backend.Close()
+		srv := &fidobroker.Server{Policy: pol, Backend: backend, Logf: logf}
 
-	go func() {
-		<-ctx.Done()
-		ln.Close()
-	}()
-	fmt.Fprintf(cmd.OutOrStdout(), "fidobrokerd: listening on %s for %d relying party ID(s)\n", addr, len(rps))
-	return srv.Serve(ln)
+		go func() {
+			<-ctx.Done()
+			ln.Close()
+		}()
+		fmt.Fprintf(cmd.OutOrStdout(), "fidobrokerd: listening on %s for %d relying party ID(s)\n", addr, len(rps))
+		ready()
+		return srv.Serve(ln)
+	})
 }
+
+// supervise runs fn until the process is asked to stop. The default is a
+// console: Ctrl+C or SIGTERM cancel the context. Windows replaces it with the
+// Service Control Manager wrapper (service_windows.go).
+var supervise = func(ctx context.Context, fn func(ctx context.Context, ready func()) error) error {
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return fn(ctx, func() {})
+}
+
+// extraCommands are the subcommands a platform adds (the Windows service
+// management ones).
+var extraCommands []func() *cobra.Command

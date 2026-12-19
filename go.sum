@@ -19,6 +19,8 @@ github.com/go-macos/iokit v0.14.0 h1:TVwBDbHSvCoJ+LgLQODLcTAJmwebDmf0bZ9LDsOvXZ0
 github.com/go-macos/iokit v0.14.0/go.mod h1:mICeLNCQgXiQ5LOqhTD948UbTRqkoO0GdRn1hN9rnPc=
 github.com/go-mswin/fido v0.1.1 h1:x/KYsqYq7Xkexk/IlMnJAimopWBZUv+ru+pMGedC/mQ=
 github.com/go-mswin/fido v0.1.1/go.mod h1:apbf/LQyiJdXYb+qBbFnBY9XGgwzuJePjDHnqb9hFeA=
+github.com/go-mswin/svc v0.1.1 h1:DZZMM7CUifqS70Af752yreFB/2hKDe1nvmNczG5/2Ac=
+github.com/go-mswin/svc v0.1.1/go.mod h1:Mi/ul/ViYbGkMnjMOpRmGWFl+8iScWcn6/3MnFgLGxg=
 github.com/inconshreveable/mousetrap v1.1.0 h1:wN+x4NVGpMsO7ErUn/mUI3vEoE6Jt13X2s0bqwp9tc8=
 github.com/inconshreveable/mousetrap v1.1.0/go.mod h1:vpF70FUmC8bwa3OWnCshd2FqLfsEA9PFc4w1p2J65bw=
 github.com/russross/blackfriday/v2 v2.1.0/go.mod h1:+Rmxgy9KzJVeS9/2gXHxylqXiyQDYRxCVz55jmeOWTM=
