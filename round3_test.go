@@ -5,6 +5,9 @@
 package fidobroker
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"strconv"
 	"testing"
 	"time"
@@ -67,12 +70,84 @@ func TestServerRefusalKeysStayBounded(t *testing.T) {
 	r.srv.limMu.Lock()
 	n := len(r.srv.limits)
 	r.srv.limMu.Unlock()
-	// 14 command keys (13 named, one "unknown") times 4 classes, plus the
-	// shed line.
-	if n > 14*4+1 {
-		t.Fatalf("%d keys after a client sent 256 commands and 300 relying parties", n)
+	// 14 command keys (13 named, one "unknown") times the refuse call sites
+	// of policy.go, plus the shed line.
+	sites := refuseCallSites(t)
+	if n > 14*sites+1 {
+		t.Fatalf("%d keys after a client sent 256 commands and 300 relying parties (limit %d)", n, 14*sites+1)
 	}
-	if k1, k2 := refusalKey(&PolicyError{Cmd: 0x77}), refusalKey(&PolicyError{Cmd: 0x78}); k1 != k2 {
+	k1, _ := refusalKey(&PolicyError{Cmd: 0x77, format: "x"})
+	k2, _ := refusalKey(&PolicyError{Cmd: 0x78, format: "x"})
+	if k1 != k2 {
 		t.Fatalf("two unknown commands, two keys: %q %q", k1, k2)
 	}
+}
+
+// Two refusals of one command for one reason but for different relying parties
+// share one window: the second relying party is only counted. This is the
+// price of a bound that a client cannot grow.
+func TestServerRefusalSameReasonOtherRPIsOnlyCounted(t *testing.T) {
+	clk := &fakeClock{t: time.Unix(1_000_000, 0)}
+	r := start(t, func(s *Server) { s.clock = clk.now })
+	c := r.conn(t)
+	for _, rp := range []string{"one.example", "two.example"} {
+		bad := gaReq()
+		bad[1] = ct(rp)
+		ask(t, c, CmdGetAssertion, bad.enc())
+	}
+	if got := countLines(r.logs, "refused"); got != 1 {
+		t.Fatalf("%d refused lines, want 1:\n%s", got, r.logs.joined())
+	}
+	clk.t = clk.t.Add(2 * time.Minute)
+	bad := gaReq()
+	bad[1] = ct("three.example")
+	ask(t, c, CmdGetAssertion, bad.enc())
+	if got := countLines(r.logs, "1 similar lines suppressed"); got != 1 {
+		t.Fatalf("no readable count line:\n%s", r.logs.joined())
+	}
+}
+
+// constantString reports whether e is a string literal or a concatenation of
+// string literals.
+func constantString(e ast.Expr) bool {
+	switch x := e.(type) {
+	case *ast.BasicLit:
+		return x.Kind == token.STRING
+	case *ast.BinaryExpr:
+		return x.Op == token.ADD && constantString(x.X) && constantString(x.Y)
+	}
+	return false
+}
+
+// Every refuse call passes a constant string as its format: the limiter keys
+// on it, so a computed format would let a client grow the table.
+func refuseCallSites(t *testing.T) int {
+	t.Helper()
+	f, err := parser.ParseFile(token.NewFileSet(), "policy.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	ast.Inspect(f, func(x ast.Node) bool {
+		call, ok := x.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		if id, ok := call.Fun.(*ast.Ident); !ok || id.Name != "refuse" {
+			return true
+		}
+		n++
+		if len(call.Args) < 2 {
+			t.Errorf("refuse call with %d arguments", len(call.Args))
+			return true
+		}
+		if !constantString(call.Args[1]) {
+			t.Errorf("refuse format is not a constant string at %v", call.Pos())
+		}
+		return true
+	})
+	if n == 0 {
+		t.Fatal("no refuse call found")
+	}
+	return n
 }

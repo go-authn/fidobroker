@@ -32,7 +32,7 @@ type Server struct {
 	// Backend talks to the key. Required.
 	Backend Backend
 	// Logf, when not nil, receives the refusals and failures. A refusal is
-	// written once per minute per command and reason class, the repeats being
+	// written once per minute per command and reason, the repeats being
 	// counted in the next line of their kind (or at shutdown); a pending count
 	// is lost if the process dies first.
 	Logf func(format string, args ...any)
@@ -75,22 +75,24 @@ const logWindow = time.Minute
 // limit is the state of one kind of line: when its window opened and how many
 // lines it has swallowed since.
 type limit struct {
+	label      string // what the summary line calls the kind; readable, no client text
 	since      time.Time
 	suppressed int
 }
 
-// logLimited writes the line if its kind has not written one in the last
+// logLimited writes the line if its kind (key) has not written one in the last
 // logWindow, and counts it otherwise. The first line after the window carries
-// the count of the ones it swallowed since the previous line of the kind, so a burst of 500 surplus connections
-// gives two lines, not 500.
-func (s *Server) logLimited(kind, format string, args ...any) {
+// the count of the ones it swallowed since the previous line of the kind, so a
+// burst of 500 surplus connections gives two lines, not 500. The key must come
+// from a closed set; label is what the summary line calls the kind.
+func (s *Server) logLimited(key, label, format string, args ...any) {
 	s.init()
 	now := s.clock()
 	s.limMu.Lock()
-	l := s.limits[kind]
+	l := s.limits[key]
 	if l == nil {
-		l = &limit{}
-		s.limits[kind] = l
+		l = &limit{label: label}
+		s.limits[key] = l
 	}
 	if !l.since.IsZero() && now.Sub(l.since) < logWindow {
 		l.suppressed++
@@ -101,44 +103,53 @@ func (s *Server) logLimited(kind, format string, args ...any) {
 	l.since, l.suppressed = now, 0
 	s.limMu.Unlock()
 	if swallowed > 0 {
-		s.logf("%s: %d similar lines suppressed since the previous one", kind, swallowed)
+		s.logf("%s: %d similar lines suppressed since the previous one", label, swallowed)
 	}
 	s.logf(format, args...)
 }
 
-// refusalKey is the limiter kind of a refusal: the command's specification name
-// (one value, "unknown", for every byte the policy does not name) and the
-// refusal's reason class. Both come from closed sets fixed in this package,
-// never from client text, so the table has at most 14 x 4 entries.
-func refusalKey(err error) string {
+// refusalKey is the limiter key and label of a refusal: the command's
+// specification name (one value, "unknown", for every byte the policy does not
+// name) and the refusal's constant format string (see refuse). Both come from
+// sets closed at compile time, never from client text, so the table holds at
+// most (command names + 1) x (refuse call sites) entries. The label names the
+// command only: the format is not shown. Two refusals of one command and
+// reason for different relying parties share a window.
+func refusalKey(err error) (key, label string) {
 	var pe *PolicyError
 	if !errors.As(err, &pe) {
-		return "refused/other"
+		return "refused/other", "refused"
 	}
 	cmd := "unknown"
 	if name := CommandName(pe.Cmd); !strings.HasPrefix(name, "command ") {
 		cmd = name
 	}
-	return "refused/" + cmd + "/" + pe.Class.String()
+	return "refused/" + cmd + "/" + pe.format, "refused " + cmd
+}
+
+// logRefusal logs a refusal under its limiter key.
+func (s *Server) logRefusal(err error) {
+	key, label := refusalKey(err)
+	s.logLimited(key, label, "refused: %v", err)
 }
 
 // flushLimited summarises what the windows still hold, at shutdown.
 func (s *Server) flushLimited() {
 	s.limMu.Lock()
 	type sum struct {
-		kind string
-		n    int
+		label string
+		n     int
 	}
 	var sums []sum
-	for kind, l := range s.limits {
+	for _, l := range s.limits {
 		if l.suppressed > 0 {
-			sums = append(sums, sum{kind, l.suppressed})
+			sums = append(sums, sum{l.label, l.suppressed})
 			l.suppressed = 0
 		}
 	}
 	s.limMu.Unlock()
 	for _, x := range sums {
-		s.logf("%s: %d similar lines suppressed", x.kind, x.n)
+		s.logf("%s: %d similar lines suppressed", x.label, x.n)
 	}
 }
 
@@ -203,7 +214,7 @@ func (s *Server) Serve(l net.Listener) error {
 		select {
 		case queue <- struct{}{}:
 		default:
-			s.logLimited("shed", "accept: %d connections waiting, one shed", n)
+			s.logLimited("shed", "shed", "accept: %d connections waiting, one shed", n)
 			c.Close()
 			continue
 		}
@@ -253,7 +264,7 @@ func (s *Server) handle(c net.Conn) {
 		// that counts is the one runOnKey gives under the key.
 		after := s.owns(c)
 		if perr := s.Policy.Check(cmd, params, after); perr != nil {
-			s.logLimited(refusalKey(perr), "refused: %v", perr)
+			s.logRefusal(perr)
 			s.disown(c)
 			if reply(c, StatusPolicy, []byte(perr.Error())) != nil {
 				return
@@ -294,7 +305,7 @@ func (s *Server) forward(c net.Conn, cmd byte, params []byte) (status byte, data
 		return 0, nil, false
 	}
 	if refusal != nil {
-		s.logLimited(refusalKey(refusal), "refused: %v", refusal)
+		s.logRefusal(refusal)
 		return StatusPolicy, []byte(refusal.Error()), true
 	}
 	switch {
