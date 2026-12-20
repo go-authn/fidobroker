@@ -48,10 +48,78 @@ type Server struct {
 	slot     chan struct{} // one token: whoever holds it owns the key
 	ownerMu  sync.Mutex
 	owner    net.Conn // the connection whose assertion series is open
+
+	// Log lines that a burst can repeat are bounded; see logLimited.
+	clock  func() time.Time // time.Now unless a test sets it
+	limMu  sync.Mutex
+	limits map[string]*limit
 }
 
 func (s *Server) init() {
-	s.initOnce.Do(func() { s.slot = make(chan struct{}, 1) })
+	s.initOnce.Do(func() {
+		s.slot = make(chan struct{}, 1)
+		if s.clock == nil {
+			s.clock = time.Now
+		}
+		s.limits = map[string]*limit{}
+	})
+}
+
+// logWindow is how long a kind of line is held to one.
+const logWindow = time.Minute
+
+// limit is the state of one kind of line: when its window opened and how many
+// lines it has swallowed since.
+type limit struct {
+	since      time.Time
+	suppressed int
+}
+
+// logLimited writes the line if its kind has not written one in the last
+// logWindow, and counts it otherwise. The first line after the window carries
+// the count of the ones it swallowed, so a burst of 500 surplus connections
+// gives two lines, not 500.
+func (s *Server) logLimited(kind, format string, args ...any) {
+	s.init()
+	now := s.clock()
+	s.limMu.Lock()
+	l := s.limits[kind]
+	if l == nil {
+		l = &limit{}
+		s.limits[kind] = l
+	}
+	if !l.since.IsZero() && now.Sub(l.since) < logWindow {
+		l.suppressed++
+		s.limMu.Unlock()
+		return
+	}
+	swallowed := l.suppressed
+	l.since, l.suppressed = now, 0
+	s.limMu.Unlock()
+	if swallowed > 0 {
+		s.logf("%s: %d similar lines suppressed in the last %v", kind, swallowed, logWindow)
+	}
+	s.logf(format, args...)
+}
+
+// flushLimited summarises what the windows still hold, at shutdown.
+func (s *Server) flushLimited() {
+	s.limMu.Lock()
+	type sum struct {
+		kind string
+		n    int
+	}
+	var sums []sum
+	for kind, l := range s.limits {
+		if l.suppressed > 0 {
+			sums = append(sums, sum{kind, l.suppressed})
+			l.suppressed = 0
+		}
+	}
+	s.limMu.Unlock()
+	for _, x := range sums {
+		s.logf("%s: %d similar lines suppressed", x.kind, x.n)
+	}
 }
 
 func (s *Server) logf(format string, args ...any) {
@@ -97,6 +165,7 @@ func (s *Server) Serve(l net.Listener) error {
 		}
 		mu.Unlock()
 		wg.Wait()
+		s.flushLimited()
 	}()
 	// Accept is never blocked by a full house: a connection that finds every
 	// slot busy waits in its own goroutine, up to n of them, and the rest are
@@ -114,7 +183,7 @@ func (s *Server) Serve(l net.Listener) error {
 		select {
 		case queue <- struct{}{}:
 		default:
-			s.logf("accept: %d connections waiting, one shed", n)
+			s.logLimited("shed", "accept: %d connections waiting, one shed", n)
 			c.Close()
 			continue
 		}
@@ -150,15 +219,6 @@ func reply(c net.Conn, status byte, data []byte) error {
 // handle serves one connection until it closes or breaks the protocol.
 func (s *Server) handle(c net.Conn) {
 	defer c.Close()
-	// A defect in the handling of one connection must not take the broker,
-	// and with it every other client's access to the key, down. The
-	// connection is closed and the panic is logged, never forwarded.
-	defer func() {
-		if r := recover(); r != nil {
-			s.disown(c)
-			s.logf("connection closed after a panic: %v", r)
-		}
-	}()
 	idle := orDefault(s.IdleTimeout, DefaultIdleTimeout)
 	for {
 		c.SetReadDeadline(time.Now().Add(idle))
@@ -173,7 +233,7 @@ func (s *Server) handle(c net.Conn) {
 		// that counts is the one runOnKey gives under the key.
 		after := s.owns(c)
 		if perr := s.Policy.Check(cmd, params, after); perr != nil {
-			s.logf("refused: %v", perr)
+			s.logLimited("refused", "refused: %v", perr)
 			s.disown(c)
 			if reply(c, StatusPolicy, []byte(perr.Error())) != nil {
 				return
@@ -214,7 +274,7 @@ func (s *Server) forward(c net.Conn, cmd byte, params []byte) (status byte, data
 		return 0, nil, false
 	}
 	if refusal != nil {
-		s.logf("refused: %v", refusal)
+		s.logLimited("refused", "refused: %v", refusal)
 		return StatusPolicy, []byte(refusal.Error()), true
 	}
 	switch {
@@ -251,8 +311,11 @@ func (s *Server) runOnKey(ctx context.Context, c net.Conn, cmd byte, params []by
 		s.disown(c)
 		return nil, perr, nil
 	}
-	out, err = s.Backend.Do(ctx, cmd, params)
+	// The series ends before the key is asked, whatever the backend then does
+	// (answer, fail, or crash the process): only a successful assertion answer,
+	// below, opens one again.
 	s.setOwner(nil)
+	out, err = s.Backend.Do(ctx, cmd, params)
 	if err == nil && (cmd == CmdGetAssertion || cmd == CmdGetNextAssertion) {
 		s.setOwner(c)
 	}

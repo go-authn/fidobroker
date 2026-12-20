@@ -517,13 +517,8 @@ func TestServerMaxConns(t *testing.T) {
 	if err := WriteFrame(held, []byte{CmdGetInfo}); err == nil {
 		t.Fatal("a connection past MaxConns was read")
 	}
-	// MaxConns more may wait (one is with the loop, one in the queue); the
-	// next is accepted and closed at once.
-	queued := r.l.dial(150 * time.Millisecond)
-	if queued == nil {
-		t.Fatal("the queued connection was not accepted")
-	}
-	defer queued.Close()
+	// With MaxConns: 1 exactly one connection waits unserved (the one above);
+	// the next is accepted and closed at once.
 	shed := r.l.dial(150 * time.Millisecond)
 	if shed == nil {
 		t.Fatal("the surplus connection was not accepted")

@@ -12,7 +12,13 @@ minor version).
 - Server: a stop no longer blocks when `MaxConns` connections are open
   (waiting connections are queued and shed); waiting for the key honours the
   request context; the GetNextAssertion series is tracked per key.
-- CBOR: map keys must be in CTAP2 canonical order.
+- CBOR: map keys must be in CTAP2 canonical order (CTAP 2.1 section 8: lower
+  major type first, then shorter encoding, then bytewise).
+- Server: the GetNextAssertion series ends before the key is asked and is set
+  again only by a successful assertion answer; the log of shed connections and
+  of refused requests is held to one line per minute plus a count of the lines
+  it swallowed. A panic in a handler is not recovered: the process dies and the
+  service manager restarts it (`CrashOnly`).
 - Windows install: refuses an empty `--allow`, and an executable that a
   non-administrator can write to (untested on a real host); go-mswin/svc
   v0.2.0, recovery `CrashOnly`, stop/uninstall timeouts reported.
