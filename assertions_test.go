@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/go-authn/fido"
 )
 
 // noPanic runs f and fails the test, by an assertion, when f panics. Several
@@ -87,7 +89,10 @@ func TestMapKeysAreOrderedShorterEncodingFirst(t *testing.T) {
 }
 
 func TestKeyBackendCloseWithoutKeyDoesNotPanic(t *testing.T) {
-	_, kb := newDevice(t)
+	// No cleanup that closes it again: a Close that panics must fail here.
+	kb := &KeyBackend{Open: func(context.Context) (*fido.Key, error) {
+		return nil, errors.New("never opened")
+	}}
 	noPanic(t, "Close", func() {
 		if err := kb.Close(); err != nil {
 			t.Errorf("Close without a key = %v, want nil", err)
@@ -126,8 +131,15 @@ func TestKeyBackendGivesUpWaitingWithoutRunning(t *testing.T) {
 		t.Errorf("%d more request(s) reached the key after the wait was given up", n)
 	}
 	close(release)
-	if err := <-first; err != nil {
-		t.Errorf("first request: %v", err)
+	// A wait that gave up must not release a key it never held: the request
+	// that does hold it would then block for ever when it lets go.
+	select {
+	case err := <-first:
+		if err != nil {
+			t.Errorf("first request: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("the request holding the key never finished: a wait that gave up released the key")
 	}
 }
 
