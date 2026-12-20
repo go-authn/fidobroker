@@ -100,6 +100,12 @@ func TestMapKeysAreOrderedByMajorTypeThenLengthThenBytes(t *testing.T) {
 		{"24 before 1", []byte{0xa2, 0x18, 0x18, 0x00, 0x01, 0x00}, false},
 		{"1 before 2", []byte{0xa2, 0x01, 0x00, 0x02, 0x00}, true},
 		{"2 before 1", []byte{0xa2, 0x02, 0x00, 0x01, 0x00}, false},
+		// For scalar keys the header byte already grows with the length, so
+		// only composite keys separate the length rule from the bytewise
+		// one: [1,2] is 3 bytes (82 01 02), [[1,2]] is 4 bytes (81 82 01 02)
+		// and is bytewise lower (0x81 < 0x82). The shorter encoding is first.
+		{"shorter array key before longer", []byte{0xa2, 0x82, 0x01, 0x02, 0x00, 0x81, 0x82, 0x01, 0x02, 0x00}, true},
+		{"longer array key before shorter", []byte{0xa2, 0x81, 0x82, 0x01, 0x02, 0x00, 0x82, 0x01, 0x02, 0x00}, false},
 	} {
 		err := Validate(tc.in)
 		switch {
