@@ -1,0 +1,4 @@
+go test fuzz v1
+byte('\x06')
+[]byte("\xa2\x01\x02\x02\x05")
+bool(false)
