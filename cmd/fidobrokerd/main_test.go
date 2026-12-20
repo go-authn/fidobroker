@@ -290,7 +290,7 @@ func TestEventLogUnavailableFallsBackToStderr(t *testing.T) {
 	var errb safeBuf
 	logf, closeLog := newLogf(&errb)
 	defer closeLog()
-	logf("refused: %s", "x")
+	logWithoutPanic(t, logf)
 	got := errb.String()
 	if !strings.Contains(got, "event log cannot be opened") || !strings.Contains(got, "refused: x\n") {
 		t.Fatalf("stderr = %q", got)
