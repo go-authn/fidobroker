@@ -150,6 +150,15 @@ func reply(c net.Conn, status byte, data []byte) error {
 // handle serves one connection until it closes or breaks the protocol.
 func (s *Server) handle(c net.Conn) {
 	defer c.Close()
+	// A defect in the handling of one connection must not take the broker,
+	// and with it every other client's access to the key, down. The
+	// connection is closed and the panic is logged, never forwarded.
+	defer func() {
+		if r := recover(); r != nil {
+			s.disown(c)
+			s.logf("connection closed after a panic: %v", r)
+		}
+	}()
 	idle := orDefault(s.IdleTimeout, DefaultIdleTimeout)
 	for {
 		c.SetReadDeadline(time.Now().Add(idle))

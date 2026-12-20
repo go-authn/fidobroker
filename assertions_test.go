@@ -101,7 +101,16 @@ func TestKeyBackendCloseWithoutKeyDoesNotPanic(t *testing.T) {
 }
 
 func TestKeyBackendGivesUpWaitingWithoutRunning(t *testing.T) {
-	d, kb := newDevice(t)
+	// Not newDevice: its cleanup closes the key under whoever is using it,
+	// and when the guard under test is gone that crashes the binary.
+	d := &device{r: start(t, nil)}
+	kb := &KeyBackend{Open: func(ctx context.Context) (*fido.Key, error) {
+		c := d.r.l.dial(5 * time.Second)
+		if c == nil {
+			return nil, errors.New("device unreachable")
+		}
+		return fido.Open(ctx, NewClient(c, "device").Transport())
+	}}
 	entered := make(chan struct{}, 4)
 	release := make(chan struct{})
 	d.r.be.fn = func(ctx context.Context, cmd byte, p []byte) ([]byte, error) {
@@ -130,23 +139,40 @@ func TestKeyBackendGivesUpWaitingWithoutRunning(t *testing.T) {
 	if n := len(entered); n != 0 {
 		t.Errorf("%d more request(s) reached the key after the wait was given up", n)
 	}
-	close(release)
 	// A wait that gave up must not release a key it never held: the request
-	// that does hold it would then block for ever when it lets go.
+	// that does hold it still does.
+	if n := len(kb.slot); n != 1 {
+		t.Errorf("the key is held by one request but the slot holds %d token(s)", n)
+	}
+	if t.Failed() {
+		// The key's holder is in an unknown state now; letting it run on
+		// would crash the binary and hide this failure. It ends with the
+		// test binary.
+		return
+	}
+	close(release)
 	select {
 	case err := <-first:
 		if err != nil {
 			t.Errorf("first request: %v", err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Error("the request holding the key never finished: a wait that gave up released the key")
+		t.Error("the request holding the key never finished")
 	}
+	kb.Close()
 }
 
 func TestServerReturnsWhenTheFrameCannotBeRead(t *testing.T) {
-	// handle is run here, not in a goroutine of the server, so that a guard
-	// that no longer returns is an assertion and not a crashed binary.
-	s := &Server{Policy: testPolicy(t), Backend: &fakeBackend{}}
+	// A frame that cannot be read ends the connection quietly. Without the
+	// guard the handler goes on with an empty request and panics, which the
+	// handler contains and logs: the log is where this test looks.
+	logs := &logBuf{}
+	s := &Server{Policy: testPolicy(t), Backend: &fakeBackend{}, Logf: logs.logf}
+	defer func() {
+		if j := logs.joined(); strings.Contains(j, "panic") {
+			t.Errorf("a frame that cannot be read made the handler panic: %s", j)
+		}
+	}()
 	for name, raw := range map[string][]byte{
 		"zero length": {0, 0, 0, 0},
 		"huge length": {0xff, 0xff, 0xff, 0xff},
