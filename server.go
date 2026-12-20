@@ -78,6 +78,8 @@ func (s *Server) Serve(l net.Listener) error {
 		n = DefaultMaxConns
 	}
 	sem := make(chan struct{}, n)
+	queue := make(chan struct{}, n)
+	stop := make(chan struct{})
 	var (
 		wg   sync.WaitGroup
 		mu   sync.Mutex
@@ -87,6 +89,7 @@ func (s *Server) Serve(l net.Listener) error {
 	// closed too, so a client that sits idle cannot hold a shutdown for the
 	// idle timeout.
 	defer func() {
+		close(stop)
 		mu.Lock()
 		for c := range live {
 			c.Close()
@@ -94,47 +97,25 @@ func (s *Server) Serve(l net.Listener) error {
 		mu.Unlock()
 		wg.Wait()
 	}()
-	// Accept runs in its own goroutine so that the loop below can wait for a
-	// free slot and for the end of the listener at the same time.
-	conns := make(chan net.Conn, n)
-	closed := make(chan struct{})
-	go func() {
-		defer close(closed)
-		for {
-			c, err := l.Accept()
-			if err != nil {
-				if errors.Is(err, net.ErrClosed) {
-					return
-				}
-				s.logf("accept: %v", err)
-				time.Sleep(acceptBackoff)
-				continue
-			}
-			// The goroutine must always be back in Accept, or it could not
-			// see the listener close: a connection that finds the queue
-			// full is shed, not held.
-			select {
-			case conns <- c:
-			default:
-				s.logf("accept: %d connections waiting, one shed", n)
-				c.Close()
-			}
-		}
-	}()
+	// Accept is never blocked by a full house: a connection that finds every
+	// slot busy waits in its own goroutine, up to n of them, and the rest are
+	// shed. Accept therefore sees the listener close at once.
 	for {
-		var c net.Conn
-		select {
-		case c = <-conns:
-		case <-closed:
-			drain(conns)
-			return nil
+		c, err := l.Accept()
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			s.logf("accept: %v", err)
+			time.Sleep(acceptBackoff)
+			continue
 		}
 		select {
-		case sem <- struct{}{}:
-		case <-closed:
+		case queue <- struct{}{}:
+		default:
+			s.logf("accept: %d connections waiting, one shed", n)
 			c.Close()
-			drain(conns)
-			return nil
+			continue
 		}
 		mu.Lock()
 		live[c] = struct{}{}
@@ -142,26 +123,20 @@ func (s *Server) Serve(l net.Listener) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			defer func() { <-sem }()
 			defer func() {
 				mu.Lock()
 				delete(live, c)
 				mu.Unlock()
 			}()
-			s.handle(c)
+			select {
+			case sem <- struct{}{}:
+				<-queue
+				defer func() { <-sem }()
+				s.handle(c)
+			case <-stop:
+				c.Close()
+			}
 		}()
-	}
-}
-
-// drain closes the connections accepted but never served.
-func drain(conns chan net.Conn) {
-	for {
-		select {
-		case c := <-conns:
-			c.Close()
-		default:
-			return
-		}
 	}
 }
 
@@ -183,8 +158,18 @@ func (s *Server) handle(c net.Conn) {
 		}
 		c.SetReadDeadline(time.Time{})
 		cmd, params := req[0], req[1:]
-		status, data, alive := s.forward(c, cmd, params)
-		if !alive || reply(c, status, data) != nil {
+		status, data, refusal, alive := s.forward(c, cmd, params)
+		if !alive {
+			return
+		}
+		if refusal != nil {
+			s.logf("refused: %v", refusal)
+			if reply(c, StatusPolicy, []byte(refusal.Error())) != nil {
+				return
+			}
+			continue
+		}
+		if reply(c, status, data) != nil {
 			return
 		}
 	}
@@ -194,7 +179,7 @@ func (s *Server) handle(c net.Conn) {
 // watches the connection: the protocol is strictly request then response, so
 // anything the peer sends meanwhile, or a close, cancels the request (the user
 // walked away) and alive comes back false.
-func (s *Server) forward(c net.Conn, cmd byte, params []byte) (status byte, data []byte, alive bool) {
+func (s *Server) forward(c net.Conn, cmd byte, params []byte) (status byte, data []byte, refusal error, alive bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), orDefault(s.RequestTimeout, DefaultRequestTimeout))
 	defer cancel()
 	gone := make(chan struct{})
@@ -214,25 +199,24 @@ func (s *Server) forward(c net.Conn, cmd byte, params []byte) (status byte, data
 	<-gone
 	c.SetReadDeadline(time.Time{})
 	if !alive {
-		return 0, nil, false
+		return 0, nil, nil, false
 	}
 	if refusal != nil {
-		s.logf("refused: %v", refusal)
-		return StatusPolicy, []byte(refusal.Error()), true
+		return 0, nil, refusal, true
 	}
 	switch {
 	case err == nil && len(out)+1 > MaxResponse:
 		s.logf("%s: response of %d bytes exceeds the limit", CommandName(cmd), len(out))
-		return StatusBroker, []byte("response too large"), true
+		return StatusBroker, []byte("response too large"), nil, true
 	case err == nil:
-		return byte(fido.StatusOK), out, true
+		return byte(fido.StatusOK), out, nil, true
 	}
 	var se *fido.StatusError
 	if errors.As(err, &se) {
-		return byte(se.Status), nil, true
+		return byte(se.Status), nil, nil, true
 	}
 	s.logf("%s: %v", CommandName(cmd), err)
-	return StatusBroker, []byte("authenticator unavailable"), true
+	return StatusBroker, []byte("authenticator unavailable"), nil, true
 }
 
 // runOnKey takes the key, asks the policy and, if it agrees, runs the request.
