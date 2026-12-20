@@ -1,0 +1,162 @@
+// Copyright (c) the go-authn authors. All rights reserved.
+//
+// SPDX-License-Identifier: BSD-3-Clause
+
+package fidobroker
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+)
+
+// noPanic runs f and fails the test, by an assertion, when f panics. Several
+// guards exist only to keep an index or a nil handle from being used; without
+// this a deleted guard shows up as a crash of the whole test binary, which
+// says nothing about what the guard is for.
+func noPanic(t *testing.T, what string, f func()) {
+	t.Helper()
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("%s: panicked: %v", what, r)
+		}
+	}()
+	f()
+}
+
+func TestValidateRefusesTruncationWithoutPanicking(t *testing.T) {
+	for name, b := range map[string][]byte{
+		"empty":            nil,
+		"one-byte arg":     {0x18},
+		"two-byte arg":     {0x19, 0x01},
+		"four-byte arg":    {0x1a, 0, 0, 0},
+		"eight-byte arg":   {0x1b, 0, 0, 0, 0, 0, 0, 0},
+		"string too short": {0x45, 1, 2},
+	} {
+		noPanic(t, name, func() {
+			err := Validate(b)
+			if !errors.Is(err, ErrCBOR) {
+				t.Errorf("%s: %x: err = %v, want a CBOR refusal", name, b, err)
+				return
+			}
+			want := "truncated"
+			if name == "string too short" {
+				want = "longer than"
+			}
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: %x: err = %q, want it to say %q", name, b, err, want)
+			}
+		})
+	}
+}
+
+func TestAsBoolReadsExactlyOneByte(t *testing.T) {
+	for name, b := range map[string][]byte{
+		"empty":     nil,
+		"two bytes": {0xf4, 0xf4},
+	} {
+		noPanic(t, name, func() {
+			if v, ok := asBool(b); ok || v {
+				t.Errorf("%s: asBool(%x) = %v, %v, want false, false", name, b, v, ok)
+			}
+		})
+	}
+}
+
+func TestMapDuplicateKeyIsNamed(t *testing.T) {
+	// Two equal keys. The order rule would refuse them too, but the reader
+	// must be told what is wrong with the request.
+	err := Validate([]byte{0xa2, 0x01, 0x00, 0x01, 0x00})
+	if !errors.Is(err, ErrCBOR) || !strings.Contains(err.Error(), "duplicate map key") {
+		t.Fatalf("err = %v, want the duplicate-key refusal", err)
+	}
+}
+
+func TestMapKeysAreOrderedShorterEncodingFirst(t *testing.T) {
+	// 24 encodes in two bytes (18 18), -1 in one (20). Bytewise 18 18 sorts
+	// before 20, by length 20 comes first: CTAP2 canonical order is by length.
+	if err := Validate([]byte{0xa2, 0x20, 0x00, 0x18, 0x18, 0x00}); err != nil {
+		t.Fatalf("the shorter key first was refused: %v", err)
+	}
+	err := Validate([]byte{0xa2, 0x18, 0x18, 0x00, 0x20, 0x00})
+	if !errors.Is(err, ErrCBOR) || !strings.Contains(err.Error(), "canonical order") {
+		t.Fatalf("the longer key first: err = %v, want the order refusal", err)
+	}
+}
+
+func TestKeyBackendCloseWithoutKeyDoesNotPanic(t *testing.T) {
+	_, kb := newDevice(t)
+	noPanic(t, "Close", func() {
+		if err := kb.Close(); err != nil {
+			t.Errorf("Close without a key = %v, want nil", err)
+		}
+	})
+}
+
+func TestKeyBackendGivesUpWaitingWithoutRunning(t *testing.T) {
+	d, kb := newDevice(t)
+	entered := make(chan struct{}, 4)
+	release := make(chan struct{})
+	d.r.be.fn = func(ctx context.Context, cmd byte, p []byte) ([]byte, error) {
+		entered <- struct{}{}
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return nil, nil
+	}
+	first := make(chan error, 1)
+	go func() {
+		_, err := kb.Do(tctx(t), CmdGetInfo, nil)
+		first <- err
+	}()
+	<-entered // the first request holds the key
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	noPanic(t, "Do", func() {
+		_, err := kb.Do(ctx, CmdGetInfo, nil)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("Do while the key is held = %v, want the deadline", err)
+		}
+	})
+	if n := len(entered); n != 0 {
+		t.Errorf("%d more request(s) reached the key after the wait was given up", n)
+	}
+	close(release)
+	if err := <-first; err != nil {
+		t.Errorf("first request: %v", err)
+	}
+}
+
+func TestServerReturnsWhenTheFrameCannotBeRead(t *testing.T) {
+	// handle is run here, not in a goroutine of the server, so that a guard
+	// that no longer returns is an assertion and not a crashed binary.
+	s := &Server{Policy: testPolicy(t), Backend: &fakeBackend{}}
+	for name, raw := range map[string][]byte{
+		"zero length": {0, 0, 0, 0},
+		"huge length": {0xff, 0xff, 0xff, 0xff},
+	} {
+		cli, srv := pipePair()
+		go func() {
+			cli.Write(raw)
+			time.AfterFunc(5*time.Second, func() { cli.Close() })
+		}()
+		done := make(chan any, 1)
+		go func() {
+			defer func() { done <- recover() }()
+			s.handle(srv)
+		}()
+		select {
+		case r := <-done:
+			if r != nil {
+				t.Errorf("%s: handle panicked: %v", name, r)
+			}
+		case <-time.After(10 * time.Second):
+			t.Errorf("%s: handle did not return", name)
+		}
+		cli.Close()
+	}
+}
