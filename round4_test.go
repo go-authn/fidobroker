@@ -128,6 +128,19 @@ func TestErrKindIsClosed(t *testing.T) {
 	}
 }
 
+// An error that is not a refusal gets one key and a plain label, and does not
+// panic the limiter.
+func TestRefusalKeyOfAnotherError(t *testing.T) {
+	k, label := refusalKey(errCustom("not a refusal"))
+	if k != "refused/other" || label != "refused" {
+		t.Fatalf("%q %q", k, label)
+	}
+	k, label = refusalKey(&PolicyError{Cmd: CmdClientPIN, format: "f", kind: "setPIN"})
+	if k != "refused/authenticatorClientPIN/f/setPIN" || label != "refused authenticatorClientPIN" {
+		t.Fatalf("%q %q", k, label)
+	}
+}
+
 type errCustom string
 
 func (e errCustom) Error() string { return string(e) }
