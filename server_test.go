@@ -506,18 +506,119 @@ func TestServerMaxConns(t *testing.T) {
 	r := start(t, func(s *Server) { s.MaxConns = 1 })
 	first := r.conn(t)
 	ask(t, first, CmdGetInfo, nil)
-	if c := r.l.dial(150 * time.Millisecond); c != nil {
-		c.Close()
-		t.Fatal("a second connection was accepted past MaxConns")
+	// One more connection is accepted and held; it is not served.
+	held := r.l.dial(150 * time.Millisecond)
+	if held == nil {
+		t.Fatal("the waiting connection was not accepted")
 	}
+	defer held.Close()
+	// It is not served: the server does not read what it writes.
+	held.SetWriteDeadline(time.Now().Add(150 * time.Millisecond))
+	if err := WriteFrame(held, []byte{CmdGetInfo}); err == nil {
+		t.Fatal("a connection past MaxConns was read")
+	}
+	// MaxConns more may wait (one is with the loop, one in the queue); the
+	// next is accepted and closed at once.
+	queued := r.l.dial(150 * time.Millisecond)
+	if queued == nil {
+		t.Fatal("the queued connection was not accepted")
+	}
+	defer queued.Close()
+	shed := r.l.dial(150 * time.Millisecond)
+	if shed == nil {
+		t.Fatal("the surplus connection was not accepted")
+	}
+	defer shed.Close()
+	expectClosed(t, shed)
 	first.Close()
-	c := r.l.dial(5 * time.Second)
-	if c == nil {
-		t.Fatal("the slot was not released")
+	if st, _ := ask(t, held, CmdGetInfo, nil); st != 0 {
+		t.Fatalf("the held connection was not served once the slot was released: %#x", st)
 	}
-	defer c.Close()
-	if st, _ := ask(t, c, CmdGetInfo, nil); st != 0 {
-		t.Fatalf("status %#x", st)
+}
+
+// With every slot busy and one connection waiting, closing the listener ends
+// Serve promptly: nothing waits on a slot that may never free.
+func TestServeStopsWithEverySlotBusy(t *testing.T) {
+	l := newPipeListener()
+	be := &fakeBackend{fn: func(ctx context.Context, cmd byte, p []byte) ([]byte, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}}
+	srv := &Server{Policy: testPolicy(t), Backend: be, MaxConns: 1}
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(l) }()
+	busy := l.dial(5 * time.Second)
+	defer busy.Close()
+	WriteFrame(busy, []byte{CmdGetInfo})
+	waiting := l.dial(5 * time.Second)
+	if waiting == nil {
+		t.Fatal("the waiting connection was not accepted")
+	}
+	defer waiting.Close()
+	time.Sleep(50 * time.Millisecond) // let Serve reach the wait for a slot
+	l.Close()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not stop with every slot busy")
+	}
+	expectClosed(t, waiting)
+}
+
+// The key is one resource for all connections: a series of assertions belongs
+// to the connection that opened it, and any request from another connection
+// that reaches the key ends it.
+func TestServerGetNextAssertionSeriesEndsWhenAnotherConnectionUsesTheKey(t *testing.T) {
+	r := start(t, nil)
+	a, b := r.conn(t), r.conn(t)
+	ga := gaReq().enc()
+	if st, _ := ask(t, a, CmdGetAssertion, ga); st != 0 {
+		t.Fatalf("A GA: %#x", st)
+	}
+	if st, _ := ask(t, b, CmdGetAssertion, ga); st != 0 {
+		t.Fatalf("B GA: %#x", st)
+	}
+	before := r.be.count()
+	if st, _ := ask(t, a, CmdGetNextAssertion, nil); st != StatusPolicy {
+		t.Fatalf("A's GNA after B used the key: %#x", st)
+	}
+	if r.be.count() != before {
+		t.Fatal("A's refused GNA reached the key")
+	}
+	if st, _ := ask(t, b, CmdGetNextAssertion, nil); st != 0 {
+		t.Fatalf("B's own GNA: %#x", st)
+	}
+	// A refused request of another connection does not touch the key, so it
+	// does not end B's series.
+	ask(t, a, CmdReset, nil)
+	if st, _ := ask(t, b, CmdGetNextAssertion, nil); st != 0 {
+		t.Fatalf("B's GNA after A's refused request: %#x", st)
+	}
+}
+
+// Waiting for the key gives up with the request's own deadline.
+func TestServerWaitForTheKeyHonoursTheRequestTimeout(t *testing.T) {
+	release := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	r := start(t, func(s *Server) { s.RequestTimeout = 150 * time.Millisecond })
+	r.be.fn = func(context.Context, byte, []byte) ([]byte, error) {
+		entered <- struct{}{}
+		<-release
+		return []byte{0xA0}, nil
+	}
+	defer close(release)
+	a, b := r.conn(t), r.conn(t)
+	WriteFrame(a, []byte{CmdGetInfo})
+	<-entered
+	st, _ := ask(t, b, CmdGetInfo, nil)
+	if st != StatusBroker {
+		t.Fatalf("status %#x, want StatusBroker", st)
+	}
+	if r.be.count() != 1 {
+		t.Fatalf("the waiting request reached the key: %d calls", r.be.count())
 	}
 }
 
@@ -530,10 +631,6 @@ func TestServerManyConnectionsByDefault(t *testing.T) {
 			t.Fatalf("connection %d not accepted", i)
 		}
 		cs = append(cs, c)
-	}
-	if c := r.l.dial(150 * time.Millisecond); c != nil {
-		c.Close()
-		t.Fatalf("connection %d accepted", DefaultMaxConns+1)
 	}
 	for _, c := range cs {
 		c.Close()

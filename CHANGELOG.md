@@ -7,6 +7,20 @@ minor version).
 
 ## [Unreleased]
 
+### Changed (review of PR 1)
+
+- Server: a stop no longer blocks when `MaxConns` connections are open
+  (waiting connections are queued and shed); waiting for the key honours the
+  request context; the GetNextAssertion series is tracked per key.
+- CBOR: map keys must be in CTAP2 canonical order.
+- Windows install: refuses an empty `--allow`, and an executable that a
+  non-administrator can write to (untested on a real host); go-mswin/svc
+  v0.2.0, recovery `CrashOnly`, stop/uninstall timeouts reported.
+- Windows service logs go to the Application event log, with fixed refusal
+  text, one line per failure, no SID and bounded length.
+- Tests never open a real security key.
+- README: untested list, policy limit on extensions and resident keys.
+
 ### Added
 - Default-deny CTAP2 policy: MakeCredential and GetAssertion for allow-listed
   relying party IDs with user verification, GetNextAssertion, GetInfo,

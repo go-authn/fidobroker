@@ -102,6 +102,9 @@ func TestValidate(t *testing.T) {
 		"truncated array element":   {0x82, 0x00, 0x18},
 		"duplicate key":             {0xa2, 0x01, 0x00, 0x01, 0x01},
 		"duplicate text key":        cmapT(ct("a"), cu(1), ct("a"), cu(2)),
+		"keys out of order":         {0xa2, 0x02, 0x00, 0x01, 0x00},
+		"longer key first":          cmapT(ct("ab"), cu(1), ct("b"), cu(2)),
+		"text keys out of order":    cmapT(ct("b"), cu(1), ct("a"), cu(2)),
 		"tag":                       {0xc0, 0x00},
 		"big tag":                   {0xd8, 0x18, 0x00},
 		"simple 0":                  {0xe0},
@@ -122,6 +125,19 @@ func TestValidate(t *testing.T) {
 			t.Errorf("%s: accepted", name)
 		} else if !errors.Is(err, ErrCBOR) {
 			t.Errorf("%s: %v is not ErrCBOR", name, err)
+		}
+	}
+}
+
+func TestCanonicalKeyOrderIsAccepted(t *testing.T) {
+	for name, b := range map[string][]byte{
+		"ascending uint keys":    {0xa2, 0x01, 0x00, 0x02, 0x00},
+		"short text before long": cmapT(ct("b"), cu(1), ct("ab"), cu(2)),
+		"same length bytewise":   cmapT(ct("a"), cu(1), ct("b"), cu(2)),
+		"uint before 1-byte int": {0xa2, 0x17, 0x00, 0x18, 0x18, 0x00},
+	} {
+		if err := Validate(b); err != nil {
+			t.Errorf("%s: %v", name, err)
 		}
 	}
 }

@@ -34,14 +34,31 @@ type KeyBackend struct {
 	// own (go-mswin/fido, go-macos/fido or go-gnulinux/fido Open).
 	Open func(ctx context.Context) (*fido.Key, error)
 
-	mu  sync.Mutex
-	key *fido.Key
+	once sync.Once
+	slot chan struct{} // one token: whoever holds it owns key
+	key  *fido.Key
 }
 
-// Do implements [Backend].
+// lock takes the key, or gives up when ctx ends first.
+func (b *KeyBackend) lock(ctx context.Context) error {
+	b.once.Do(func() { b.slot = make(chan struct{}, 1) })
+	select {
+	case b.slot <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (b *KeyBackend) unlock() { <-b.slot }
+
+// Do implements [Backend]. A request waiting for the key gives up with the
+// context's error when ctx ends.
 func (b *KeyBackend) Do(ctx context.Context, cmd byte, params []byte) ([]byte, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	if err := b.lock(ctx); err != nil {
+		return nil, err
+	}
+	defer b.unlock()
 	if b.key == nil {
 		k, err := b.Open(ctx)
 		if err != nil {
@@ -66,8 +83,9 @@ func (b *KeyBackend) Do(ctx context.Context, cmd byte, params []byte) ([]byte, e
 
 // Close releases the key, if one is open.
 func (b *KeyBackend) Close() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.once.Do(func() { b.slot = make(chan struct{}, 1) })
+	b.slot <- struct{}{}
+	defer b.unlock()
 	if b.key == nil {
 		return nil
 	}

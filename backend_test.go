@@ -209,5 +209,49 @@ func TestKeyBackendSerialises(t *testing.T) {
 	}
 }
 
+func TestKeyBackendWaitHonoursContext(t *testing.T) {
+	d, kb := newDevice(t)
+	entered := make(chan struct{}, 4)
+	release := make(chan struct{})
+	d.r.be.fn = func(ctx context.Context, cmd byte, p []byte) ([]byte, error) {
+		entered <- struct{}{}
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return nil, nil
+	}
+	first := make(chan error, 1)
+	go func() {
+		_, err := kb.Do(tctx(t), CmdGetInfo, nil)
+		first <- err
+	}()
+	<-entered // the first request holds the key
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := kb.Do(ctx, CmdGetInfo, nil)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("waiting request: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("a request waiting for the key ignored its context")
+	}
+	close(release)
+	if err := <-first; err != nil {
+		t.Fatalf("first request: %v", err)
+	}
+	// The key is free again.
+	if _, err := kb.Do(tctx(t), CmdGetInfo, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // KeyBackend is the Server's Backend in the daemon.
 var _ Backend = (*KeyBackend)(nil)

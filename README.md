@@ -40,7 +40,8 @@ name is refused whatever its parameters).
 
 Requests are limited to 7609 bytes (the CTAPHID maximum message, `fido.MaxMessage`), and
 the CBOR is decoded by a strict canonical decoder (depth 8, 256 map pairs, 1024
-array items, no indefinite lengths, no duplicate keys, no trailing bytes) before
+array items, no indefinite lengths, no duplicate keys, map keys in CTAP2
+canonical order (shorter encoding first, then bytewise), no trailing bytes) before
 the policy looks at it. The **original bytes** are forwarded, not a re-encoding.
 
 A refusal is answered with the vendor status 0xF0 (CTAP 8.2 reserves 0xF0 to
@@ -102,7 +103,7 @@ time.
 ### Windows service
 
 On Windows `fidobrokerd` runs as a service through
-[go-mswin/svc](https://github.com/go-mswin/svc) v0.1.1; started from a console it
+[go-mswin/svc](https://github.com/go-mswin/svc) v0.2.0; started from a console it
 runs in the foreground (Ctrl+C stops it). From an elevated prompt:
 
 ```
@@ -121,13 +122,49 @@ fidobrokerd uninstall
   created and the service started under it, and that it passes the FIDO HID
   access check like LocalSystem.** The documented fallback is LocalSystem,
   chosen explicitly with `install --account localsystem`.
+- `--allow` and at least one valid `--rp` are required at install (an empty
+  `--allow` is refused: there is no default for the account that may connect).
+- **Install path.** `install` registers the executable where it sits, so it
+  refuses a binary (or a parent directory) that an account other than SYSTEM,
+  Administrators and TrustedInstaller can write to, replace or re-permission.
+  Move it under `C:\Program Files` first. **UNTESTED on a real Windows host**:
+  the rule is unit-tested on synthetic ACLs, the ACL reader is only compiled.
 - A requested stop reports exit code 0 to the Service Control Manager; an error
-  at stop is logged, not reported. Recovery restarts the service after a
-  *reported* failure only through the "non-crash failures" flag, which Windows
-  applies at the next system start; a process that dies is restarted after the recovery delay (5 s, then 30 s).
+  at stop is logged, not reported. Recovery is set to `CrashOnly`: a process
+  that dies is restarted after the recovery delay (5 s, then 30 s), but an
+  error returned by the handler (pipe in use, bad flag, listener failure) is
+  not retried, because it would come back identically and the "non-crash
+  failures" flag only takes effect at the next system start.
+- `stop` and `uninstall` wait 30 s; on a timeout they say the service was
+  still running and, for `uninstall`, that it was **not** uninstalled.
 - Run the daemon elevated when testing by hand; it warns when it is not.
-- A connection from any other account is refused by ownerlisten
-  (named-pipe DACL, then a client-SID check) and logged.
+- **Logging.** Under the Service Control Manager the lines go to the Application
+  event log (source `fidobroker`); from a console they go to stderr (also when
+  the event log cannot be opened, with a warning). A connection from another
+  account is refused by ownerlisten (named-pipe DACL, then a client-SID check)
+  and logged with a fixed text ("the peer is not the allowed account", "the peer
+  could not be identified", "the peer was refused"): never a SID, user name,
+  PIN, token or credential id. Every line has control characters replaced,
+  SIDs redacted and is cut at 400 bytes. For a failure of the service only the
+  first line of the error is logged, never a panic's stack (it names build paths
+  and argument words).
+- **Service account different from the allowed account.** The ownerlisten
+  CI measured it on Windows: with the old pipe DACL the listener failed to keep
+  accepting and the DACL test failed ([run](https://github.com/go-authn/ownerlisten/actions/runs/50538098776)); with the new
+  DACL both pass ([run](https://github.com/go-authn/ownerlisten/actions/runs/50538101514)). That is all that was measured.
+
+### Untested
+
+Nothing below has run on a real Windows host with a real key:
+
+- creating the virtual account `NT SERVICE\fidobroker` and starting the service
+  under it;
+- that account's access to the FIDO HID device;
+- `svc` as a real Windows service (Service Control Manager, event log source,
+  recovery actions, stop and uninstall timeouts);
+- whether a virtual account can identify the client process of another user
+  (the peer-SID check against a client of a different account);
+- the install-path ACL check on real files.
 
 ## Risks and limits
 
@@ -140,7 +177,16 @@ fidobrokerd uninstall
   bytes keep the two views the same, but a difference would be a bypass.
   The decoder is fuzzed (corpora in `testdata/fuzz`).
 - **One key, shared.** Requests from all connections are serialised on a single
-  key; an authorised client can occupy it (a request has a timeout).
+  key; an authorised client can occupy it (a request has a timeout, and waiting
+  for the key honours it). Connections beyond `MaxConns` wait in a bounded queue
+  and are shed when it is full; stopping the server does not wait for them. The
+  GetNextAssertion series is tracked for the key, not per connection: another
+  connection's use of the key ends it.
+- **Extensions and resident keys are forwarded unexamined.** The policy checks
+  the command, the RP ID and the options it names; it does not interpret
+  `extensions` or `rk` in makeCredential and getAssertion. This is a stated
+  policy limit, not a guarantee about what an extension or a resident
+  credential does on the key.
 - **ClientPIN narrowing** (above) is untested on hardware.
 - The listener's guarantees are those of
   [ownerlisten](https://github.com/go-authn/ownerlisten), which is not tagged yet

@@ -8,12 +8,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"net"
 	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-authn/fido"
 	"github.com/go-authn/fidobroker"
@@ -180,23 +182,161 @@ func TestServesUntilContextEnds(t *testing.T) {
 	if gotAddr != "alice.sock" || gotOpts.Principal != "alice" || gotOpts.OnRefuse == nil {
 		t.Errorf("listen(%q, %+v)", gotAddr, gotOpts)
 	}
-	gotOpts.OnRefuse(errors.New("wrong peer"))
+	gotOpts.OnRefuse(ownerlisten.ErrWrongPeer)
 	if got := out.String(); !strings.Contains(got, "listening on alice.sock for 2 relying party ID(s)") {
 		t.Errorf("stdout = %q", got)
 	}
-	if got := errb.String(); !strings.Contains(got, "refused connection: wrong peer") {
+	if got := errb.String(); !strings.Contains(got, "refused connection: the peer is not the allowed account") {
 		t.Errorf("stderr = %q", got)
 	}
 }
 
-func TestPlatformOpenSignature(t *testing.T) {
-	// platformOpen is a thin shim over the OS transport package; without a key
-	// attached it must fail, not hang or panic.
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	if k, err := platformOpen(ctx); err == nil {
-		k.Close()
-		t.Skip("a FIDO authenticator is attached")
+// No test opens a real security key: a key plugged in would be asked for a
+// touch, and a test run is not a user. TestMain makes the default opener fail,
+// and every test that needs a key replaces it with a fake.
+func TestMain(m *testing.M) {
+	openKey = func(context.Context) (*fido.Key, error) {
+		return nil, errors.New("a test tried to open a real security key")
+	}
+	os.Exit(m.Run())
+}
+
+// platformOpen is the daemon's opener on this system. Only its signature is
+// checked here: calling it would open a key if one is plugged in, and the
+// per-system transports are tested in their own modules.
+var _ func(context.Context) (*fido.Key, error) = platformOpen
+
+func TestNoTestOpensARealKey(t *testing.T) {
+	if _, err := openKey(context.Background()); err == nil || !strings.Contains(err.Error(), "real security key") {
+		t.Fatalf("openKey = %v", err)
+	}
+}
+
+// With an event log (a Windows service) the refusals and failures go there,
+// cleaned, and nothing goes to stderr.
+func TestLinesGoToTheEventLogWhenThereIsOne(t *testing.T) {
+	var lines []string
+	var mu sync.Mutex
+	closed := false
+	swap(t, &openEventLog, func() (sink, func(), error) {
+		return func(level slog.Level, line string) {
+				mu.Lock()
+				defer mu.Unlock()
+				lines = append(lines, level.String()+" "+line)
+			}, func() {
+				mu.Lock()
+				defer mu.Unlock()
+				closed = true
+			}, nil
+	})
+	ln := newFakeListener()
+	var opts ownerlisten.Options
+	swap(t, &listen, func(_ string, o ownerlisten.Options) (net.Listener, error) { opts = o; return ln, nil })
+	swap(t, &openKey, func(context.Context) (*fido.Key, error) {
+		return nil, errors.New("no key for S-1-5-21-1-2-3-1001\nsecond line")
+	})
+	cmd := RootCmd()
+	var out, errb safeBuf
+	cmd.SetOut(&out)
+	cmd.SetErr(&errb)
+	cmd.SetArgs([]string{"--listen", "x", "--allow", "S-1-5-21-1-2-3-1001", "--rp", "example.org"})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- cmd.ExecuteContext(ctx) }()
+
+	a, b := net.Pipe()
+	select {
+	case ln.conns <- b:
+	case <-time.After(5 * time.Second):
+		t.Fatal("not accepting")
+	}
+	cl := fidobroker.NewClient(a, "test")
+	defer cl.Close()
+	rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer rcancel()
+	if _, err := cl.Do(rctx, fidobroker.CmdGetInfo, nil); err == nil {
+		t.Fatal("no error")
+	}
+	opts.OnRefuse(errors.New("peer S-1-5-21-9-9-9-500 refused"))
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	all := strings.Join(lines, "\n")
+	if !strings.Contains(all, "WARN refused connection: the peer was refused") {
+		t.Errorf("no refusal in the event log:\n%s", all)
+	}
+	if !strings.Contains(all, "GetInfo: ") || !strings.Contains(all, "<sid> second line") {
+		t.Errorf("the key failure is not in the event log, cleaned:\n%s", all)
+	}
+	if strings.Contains(all, "S-1-5-21") {
+		t.Errorf("a SID reached the event log:\n%s", all)
+	}
+	if !closed {
+		t.Error("the event log was not closed")
+	}
+	if got := errb.String(); got != "" {
+		t.Errorf("stderr = %q", got)
+	}
+}
+
+// An event log that cannot be opened is a warning on stderr, not the end of the
+// daemon: the lines go to stderr.
+func TestEventLogUnavailableFallsBackToStderr(t *testing.T) {
+	swap(t, &openEventLog, func() (sink, func(), error) { return nil, func() {}, errors.New("no event log") })
+	var errb safeBuf
+	logf, closeLog := newLogf(&errb)
+	defer closeLog()
+	logf("refused: %s", "x")
+	got := errb.String()
+	if !strings.Contains(got, "event log cannot be opened") || !strings.Contains(got, "refused: x\n") {
+		t.Fatalf("stderr = %q", got)
+	}
+}
+
+func TestCleanLine(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"plain", "plain"},
+		{"a\nb\r\tc\x00d", "a b  c d"},
+		{"user S-1-5-21-1-2-3-1001 and S-1-5-18.", "user <sid> and <sid>."},
+		{"S-1-", "<sid>"},
+		{"S-2-5", "S-2-5"},
+	} {
+		if got := cleanLine(tc.in); got != tc.want {
+			t.Errorf("cleanLine(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	long := cleanLine(strings.Repeat("é", 1000))
+	if len(long) > maxLogLine+len(" [truncated]") || !strings.HasSuffix(long, " [truncated]") || !utf8.ValidString(long) {
+		t.Errorf("long line: %d bytes, valid %v", len(long), utf8.ValidString(long))
+	}
+	if got := cleanLine(strings.Repeat("a", maxLogLine)); strings.Contains(got, "truncated") {
+		t.Error("a line of exactly maxLogLine bytes was truncated")
+	}
+}
+
+func TestFirstLineKeepsAPanicsStackOut(t *testing.T) {
+	err := errors.New("svc: handler panicked: boom\ngoroutine 7 [running]:\nmain.f(0xc000012345)")
+	if got := firstLine(err); got != "svc: handler panicked: boom" {
+		t.Errorf("firstLine = %q", got)
+	}
+}
+
+func TestRefusalText(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{ownerlisten.ErrWrongPeer, "the peer is not the allowed account"},
+		{&ownerlisten.RefusedError{Reason: ownerlisten.ErrUnidentified}, "the peer could not be identified"},
+		{errors.New("uid 1001"), "the peer was refused"},
+	} {
+		if got := refusalText(tc.err); got != tc.want {
+			t.Errorf("refusalText(%v) = %q, want %q", tc.err, got, tc.want)
+		}
 	}
 }
 

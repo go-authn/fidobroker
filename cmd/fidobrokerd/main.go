@@ -89,15 +89,15 @@ func run(cmd *cobra.Command, addr, allow string, rps []string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	errw := cmd.ErrOrStderr()
-	logf := func(format string, a ...any) { fmt.Fprintf(errw, format+"\n", a...) }
-	return supervise(ctx, func(ctx context.Context, ready func()) error {
+	logf, closeLog := newLogf(cmd.ErrOrStderr())
+	defer closeLog()
+	return supervise(ctx, logf, func(ctx context.Context, ready func()) error {
 		if w := platformWarning(); w != "" {
 			logf("warning: %s", w)
 		}
 		ln, err := listen(addr, ownerlisten.Options{
 			Principal: allow,
-			OnRefuse:  func(err error) { logf("refused connection: %v", err) },
+			OnRefuse:  func(err error) { logf("refused connection: %s", refusalText(err)) },
 		})
 		if err != nil {
 			return err
@@ -118,8 +118,9 @@ func run(cmd *cobra.Command, addr, allow string, rps []string) error {
 
 // supervise runs fn until the process is asked to stop. The default is a
 // console: Ctrl+C or SIGTERM cancel the context. Windows replaces it with the
-// Service Control Manager wrapper (service_windows.go).
-var supervise = func(ctx context.Context, fn func(ctx context.Context, ready func()) error) error {
+// Service Control Manager wrapper (service_windows.go), which reports through
+// logf the error that would otherwise go to a stderr nobody reads.
+var supervise = func(ctx context.Context, _ func(string, ...any), fn func(ctx context.Context, ready func()) error) error {
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	return fn(ctx, func() {})

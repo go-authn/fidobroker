@@ -5,6 +5,7 @@
 package fidobroker
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"unicode/utf8"
@@ -23,7 +24,8 @@ import (
 //   - no tags;
 //   - simple values only false, true and null, and floats of any width;
 //   - no duplicate key in a map (a duplicate is the classic way to show two
-//     parsers two different requests);
+//     parsers two different requests), and keys in CTAP2 canonical order
+//     (shorter encoding first, then bytewise);
 //   - nesting at most maxDepth, at most maxPairs pairs per map and maxArray
 //     elements per array;
 //   - text strings must be valid UTF-8;
@@ -139,6 +141,7 @@ func scan(b []byte, depth int) (int, error) {
 		}
 		n := hl
 		seen := make(map[string]struct{}, arg)
+		var prev []byte
 		for i := uint64(0); i < arg; i++ {
 			m, err := scan(b[n:], depth+1)
 			if err != nil {
@@ -149,6 +152,13 @@ func scan(b []byte, depth int) (int, error) {
 				return 0, bad("duplicate map key")
 			}
 			seen[k] = struct{}{}
+			// CTAP2 canonical CBOR: keys sorted by their encoding, shorter
+			// first, then bytewise. A reader that sorts and one that does
+			// not could otherwise see two different requests.
+			if i > 0 && !keyAfter(prev, b[n:n+m]) {
+				return 0, bad("map keys not in canonical order")
+			}
+			prev = b[n : n+m]
 			n += m
 			m, err = scan(b[n:], depth+1)
 			if err != nil {
@@ -168,6 +178,15 @@ func scan(b []byte, depth int) (int, error) {
 		}
 		return 0, bad("simple value other than false, true, null")
 	}
+}
+
+// keyAfter reports whether encoded key k sorts strictly after prev in CTAP2
+// canonical order: the shorter encoding first, equal lengths bytewise.
+func keyAfter(prev, k []byte) bool {
+	if len(prev) != len(k) {
+		return len(prev) < len(k)
+	}
+	return bytes.Compare(prev, k) < 0
 }
 
 // Validate reports whether b is exactly one item this decoder accepts.

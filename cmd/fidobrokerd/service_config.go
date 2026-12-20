@@ -5,9 +5,12 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"strings"
+	"time"
 
+	"github.com/go-authn/fidobroker"
 	"github.com/go-mswin/svc"
 )
 
@@ -39,13 +42,22 @@ func serviceConfig(exe, addr, allow string, rps []string, account string) (svc.C
 	if addr == "" {
 		return svc.Config{}, fmt.Errorf("--listen is required")
 	}
+	// The service does not run as the account that should reach it, so the
+	// daemon's own default for --allow (the account running it) would be the
+	// virtual account itself: nobody could connect. Refuse now, not at the
+	// first start.
+	if allow == "" {
+		return svc.Config{}, fmt.Errorf("--allow is required: the service runs as its own account, so it cannot default to the one that should connect")
+	}
 	if len(rps) == 0 {
 		return svc.Config{}, fmt.Errorf("at least one --rp is required")
 	}
-	args := []string{"--listen", addr}
-	if allow != "" {
-		args = append(args, "--allow", allow)
+	// The same check the daemon makes at start, so a service that could never
+	// start is not installed.
+	if _, err := fidobroker.NewPolicy(rps...); err != nil {
+		return svc.Config{}, err
 	}
+	args := []string{"--listen", addr, "--allow", allow}
 	for _, rp := range rps {
 		args = append(args, "--rp", rp)
 	}
@@ -57,6 +69,27 @@ func serviceConfig(exe, addr, allow string, rps []string, account string) (svc.C
 		Args:        args,
 		Account:     acct,
 		StartType:   svc.StartAutomatic,
-		SDDL:        serviceSDDL,
+		// CrashOnly: restart the process only when it dies, never when the
+		// handler returns an error. What makes this daemon return an error (a
+		// pipe name in use, an address it refuses, a bad flag, a listener that
+		// failed) comes back identically after a restart, so restarting it
+		// repeats the failure and fills the event log; a crash is what a restart
+		// can cure. It also does not depend on the failure-actions flag, which
+		// Windows applies only from the next system start.
+		Recovery: svc.Recovery{CrashOnly: true},
+		SDDL:     serviceSDDL,
 	}, nil
+}
+
+// stopFailure words an error of svc.Stop or svc.Uninstall. A timeout means the
+// service is still STOP_PENDING: Uninstall has then NOT deleted it, and the
+// operator must know it is neither stopped nor removed.
+func stopFailure(verb string, timeout time.Duration, err error) error {
+	if errors.Is(err, svc.ErrTimeout) {
+		if verb == "uninstall" {
+			return fmt.Errorf("the service did not stop within %v, so it was NOT uninstalled: it is still stopping; wait for it or end its process, then run uninstall again: %w", timeout, err)
+		}
+		return fmt.Errorf("the service did not stop within %v: it is still stopping; wait for it or end its process: %w", timeout, err)
+	}
+	return err
 }
