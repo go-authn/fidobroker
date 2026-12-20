@@ -110,11 +110,13 @@ func (s *Server) logLimited(key, label, format string, args ...any) {
 
 // refusalKey is the limiter key and label of a refusal: the command's
 // specification name (one value, "unknown", for every byte the policy does not
-// name) and the refusal's constant format string (see refuse). Both come from
-// sets closed at compile time, never from client text, so the table holds at
-// most (command names + 1) x (refuse call sites) entries. The label names the
-// command only: the format is not shown. Two refusals of one command and
-// reason for different relying parties share a window.
+// name), the refusal's constant format string (see refuse) and its kind, a name
+// from a fixed table when the format prints a request value (the ClientPIN
+// subcommand, a decoder error, a small key or permission mask, one bucket for
+// the rest). All come from sets closed in the code, never from client text, so
+// the table holds a bounded number of entries. The label names the command
+// only: the format is not shown. Two refusals of one command, format and kind
+// for different relying parties share a window.
 func refusalKey(err error) (key, label string) {
 	var pe *PolicyError
 	if !errors.As(err, &pe) {
@@ -124,7 +126,7 @@ func refusalKey(err error) (key, label string) {
 	if name := CommandName(pe.Cmd); !strings.HasPrefix(name, "command ") {
 		cmd = name
 	}
-	return "refused/" + cmd + "/" + pe.format, "refused " + cmd
+	return "refused/" + cmd + "/" + pe.format + "/" + pe.kind, "refused " + cmd
 }
 
 // logRefusal logs a refusal under its limiter key.

@@ -17,8 +17,10 @@ minor version).
 - Server: the GetNextAssertion series ends before the key is asked and is set
   again only by a successful assertion answer; the log of shed connections is
   held to one line per minute plus a count, and refusals to one line per minute
-  for each command and reason (the refusal's constant format string, so the
-  table is bounded), so a refusal never hides a different one. A panic in a
+  for each command and reason (the refusal's constant format string plus, where
+  it prints a request value, a name from a fixed table: the ClientPIN
+  subcommand, the decoder's error, a small key or mask, one bucket for the
+  rest; so the table is bounded), so a refusal never hides a different one. A panic in a
   handler is not recovered: the process dies and the service manager restarts
   it (`CrashOnly`).
 - Windows install: refuses an empty `--allow`, and an executable that a

@@ -48,6 +48,10 @@ type PolicyError struct {
 	// reason, so the set of values is closed at compile time. The server keys
 	// its log limiter on it, never on Reason, which holds client text.
 	format string
+	// kind tells apart refusals that share a format because it prints a value:
+	// a name from a fixed table (see errKind, small, subName), never client
+	// text, so the limiter's key space stays closed.
+	kind string
 }
 
 func (e *PolicyError) Error() string {
@@ -61,8 +65,73 @@ func (e *PolicyError) Is(target error) bool { return target == ErrPolicy }
 // string literal or a constant expression), never text taken from a request:
 // the format is kept as the reason's identity for the log limiter, so it must
 // come from a set that is closed at compile time.
+//
+// When an argument is an error (the "%v" refusals), the refusal's kind is that
+// error's kind from a fixed table; see errKind.
 func refuse(cmd byte, format string, a ...any) error {
-	return &PolicyError{Cmd: cmd, Reason: fmt.Sprintf(format, a...), format: format}
+	kind := ""
+	for _, x := range a {
+		if err, ok := x.(error); ok {
+			kind = errKind(err)
+		}
+	}
+	return &PolicyError{Cmd: cmd, Reason: fmt.Sprintf(format, a...), format: format, kind: kind}
+}
+
+// refuseKind is refuse for a format that prints a request value: kind must be
+// a name from a closed table (subName, small), never text of the request.
+func refuseKind(cmd byte, kind, format string, a ...any) error {
+	return &PolicyError{Cmd: cmd, Reason: fmt.Sprintf(format, a...), format: format, kind: kind}
+}
+
+// errProtocol is the refusal of a pinUvAuthProtocol other than 1 and 2.
+var errProtocol = errors.New("pinUvAuthProtocol must be 1 or 2")
+
+// errKind names an error from a closed set: the decoder's reasons (every
+// cborError is made by bad with a constant string), the protocol error, or
+// "other". It never returns text taken from a request.
+func errKind(err error) string {
+	var ce *cborError
+	switch {
+	case errors.As(err, &ce):
+		return "cbor: " + ce.why
+	case errors.Is(err, errProtocol):
+		return "protocol"
+	}
+	return "other"
+}
+
+// small names a value of a small closed domain (a map key, a permission
+// bitmask): the value itself below limit, one bucket above.
+func small(v, limit uint64) string {
+	if v >= limit {
+		return "other"
+	}
+	return fmt.Sprintf("%#02x", v)
+}
+
+// subName names a ClientPIN subCommand of CTAP 2.1 section 6.5.5, and "other"
+// for any value the specification does not give.
+func subName(sub uint64) string {
+	switch sub {
+	case 0x01:
+		return "getPinRetries"
+	case 0x02:
+		return "getKeyAgreement"
+	case 0x03:
+		return "setPIN"
+	case 0x04:
+		return "changePIN"
+	case 0x05:
+		return "getPinToken"
+	case 0x06:
+		return "getPinUvAuthTokenUsingUvWithPermissions"
+	case 0x07:
+		return "getUVRetries"
+	case 0x08:
+		return "getPinUvAuthTokenUsingPinWithPermissions"
+	}
+	return "other"
 }
 
 // CommandName is the specification's name for a command byte, for messages.
@@ -265,7 +334,7 @@ func (p *Policy) checkClientPIN(params []byte) error {
 		// protocol number accompanies it.
 		for k := range m {
 			if k != cpProtocol && k != cpSubCommand {
-				return refuse(cmd, "getKeyAgreement carries key %#02x", k)
+				return refuseKind(cmd, small(k, 0x10), "getKeyAgreement carries key %#02x", k)
 			}
 		}
 		if _, err := protocolOf(m[cpProtocol]); err != nil {
@@ -280,7 +349,7 @@ func (p *Policy) checkClientPIN(params []byte) error {
 			switch k {
 			case cpProtocol, cpSubCommand, cpKeyAgree, cpPermissions, cpRPID:
 			default:
-				return refuse(cmd, "getPinUvAuthTokenUsingUvWithPermissions carries key %#02x", k)
+				return refuseKind(cmd, small(k, 0x10), "getPinUvAuthTokenUsingUvWithPermissions carries key %#02x", k)
 			}
 		}
 		if _, err := protocolOf(m[cpProtocol]); err != nil {
@@ -294,11 +363,11 @@ func (p *Policy) checkClientPIN(params []byte) error {
 			return refuse(cmd, "no permissions")
 		}
 		if perms == 0 || perms&^(permMakeCredential|permGetAssertion) != 0 {
-			return refuse(cmd, "permissions %#x: only mc (0x01) and ga (0x02) are allowed", perms)
+			return refuseKind(cmd, small(perms, 0x40), "permissions %#x: only mc (0x01) and ga (0x02) are allowed", perms)
 		}
 		return p.checkRP(cmd, "rpId", m[cpRPID])
 	}
-	return refuse(cmd, "subCommand %#02x is not allowed (only getKeyAgreement 0x02 and "+
+	return refuseKind(cmd, subName(sub), "subCommand %#02x is not allowed (only getKeyAgreement 0x02 and "+
 		"getPinUvAuthTokenUsingUvWithPermissions 0x06)", sub)
 }
 
@@ -330,7 +399,7 @@ func truncate(s string) string {
 func onlyKeys(cmd byte, m map[uint64][]byte, lo, hi uint64) error {
 	for k := range m {
 		if k < lo || k > hi {
-			return refuse(cmd, "parameter key %#02x is not allowed", k)
+			return refuseKind(cmd, small(k, 0x10), "parameter key %#02x is not allowed", k)
 		}
 	}
 	return nil
@@ -358,7 +427,7 @@ func checkOptions(cmd byte, raw []byte) error {
 func protocolOf(raw []byte) (uint64, error) {
 	v, ok := asUint(raw)
 	if !ok || (v != 1 && v != 2) {
-		return 0, errors.New("pinUvAuthProtocol must be 1 or 2")
+		return 0, errProtocol
 	}
 	return v, nil
 }

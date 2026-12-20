@@ -53,14 +53,25 @@ pass through unchanged.
 
 Refusals are logged, but a burst is bounded: a refusal is written once per
 minute for each command (its specification name, or `unknown` for a byte the
-policy does not name) and reason (the refusal's fixed message, never the text a
-client sent), so one harmless refusal never hides another. Repeats inside the
-window are only counted, and the count is written with the next line of that
-kind or at shutdown; **a pending count is lost if the process dies first**.
-The price of that bound: two refusals of the same command and reason for
-**different relying party ids** share one window, so the second id is only
-counted, not named.
-The same applies to connections shed above `MaxConns`.
+policy does not name) and reason. A reason is the refusal's fixed message plus,
+where that message prints a request value, a name from a fixed table: the
+ClientPIN subcommand (its CTAP 2.1 name, or `other`), the decoder's error (one
+of its fixed reasons), a parameter key below 0x10 and a permission mask below
+0x40 (each, or `other`). Nothing a client sends makes a new kind, so the table
+is bounded. Two refusals of different kinds each get their own line, even from
+different connections.
+
+What is shared: the same command, message and kind for **different relying
+party ids** (so the second id is only counted, not named); every command byte
+the policy does not name; every subcommand, parameter key or permission mask
+that falls in `other`. It is an operational log, not an audit record of what
+was refused.
+
+Repeats inside the window are only counted. The count is written with the next
+line of the same kind or at shutdown, so a burst that never recurs shows its
+count late or never on a long-running service, and **a pending count is lost if
+the process dies first**. The same applies to connections shed above
+`MaxConns`.
 
 What the broker cannot do: it never holds the PIN or the PIN/UV auth token, so
 it **cannot verify the `pinUvAuthParam` HMAC**. "User verification required"
