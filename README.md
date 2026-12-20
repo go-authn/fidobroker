@@ -51,6 +51,14 @@ missing, the response is too large) is 0xF1. A client that does not know them
 sees an unknown error and fails closed. The authenticator's own error statuses
 pass through unchanged.
 
+Refusals are logged, but a burst is bounded: a refusal is written once per
+minute for each command (its specification name, or `unknown` for a byte the
+policy does not name) and reason class (`command`, `sequence`, `rp`,
+`malformed`), so one harmless refusal never hides another. Repeats inside the
+window are only counted, and the count is written with the next line of that
+kind or at shutdown; **a pending count is lost if the process dies first**.
+The same applies to connections shed above `MaxConns`.
+
 What the broker cannot do: it never holds the PIN or the PIN/UV auth token, so
 it **cannot verify the `pinUvAuthParam` HMAC**. "User verification required"
 means a parameter of the right shape (16 to 32 bytes) is present; the
@@ -135,7 +143,10 @@ fidobrokerd uninstall
   that dies is restarted after the recovery delay (5 s, then 30 s), but an
   error returned by the handler (pipe in use, bad flag, listener failure) is
   not retried, because it would come back identically and the "non-crash
-  failures" flag only takes effect at the next system start.
+  failures" flag only takes effect at the next system start. A panic in a
+  request handler is not recovered: the process dies and is restarted, and
+  **nothing writes the cause to the event log**, so a crash loop shows
+  restarts without a reason.
 - `stop` and `uninstall` wait 30 s; on a timeout they say the service was
   still running and, for `uninstall`, that it was **not** uninstalled.
 - Run the daemon elevated when testing by hand; it warns when it is not.

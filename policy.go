@@ -44,6 +44,37 @@ var ErrPolicy = errors.New("fidobroker: refused by policy")
 type PolicyError struct {
 	Cmd    byte
 	Reason string
+	// Class is a coarse reason from a closed set fixed in this file, never
+	// text a client controls: the server keys its log limiter on it.
+	Class RefusalClass
+}
+
+// RefusalClass groups refusals into a closed set that a log limiter can key on.
+type RefusalClass uint8
+
+const (
+	// ClassMalformed is the default: a request that is not well formed or not
+	// within what the policy lets through.
+	ClassMalformed RefusalClass = iota
+	// ClassCommand is a command the policy does not name at all.
+	ClassCommand
+	// ClassSequence is a GetNextAssertion with no allowed series behind it.
+	ClassSequence
+	// ClassRP is a relying party identifier that is not allow-listed.
+	ClassRP
+)
+
+// String names a class; it is one of four fixed words.
+func (c RefusalClass) String() string {
+	switch c {
+	case ClassCommand:
+		return "command"
+	case ClassSequence:
+		return "sequence"
+	case ClassRP:
+		return "rp"
+	}
+	return "malformed"
 }
 
 func (e *PolicyError) Error() string {
@@ -55,6 +86,11 @@ func (e *PolicyError) Is(target error) bool { return target == ErrPolicy }
 
 func refuse(cmd byte, format string, a ...any) error {
 	return &PolicyError{Cmd: cmd, Reason: fmt.Sprintf(format, a...)}
+}
+
+// refuseClass is refuse with a reason class other than ClassMalformed.
+func refuseClass(cmd byte, class RefusalClass, format string, a ...any) error {
+	return &PolicyError{Cmd: cmd, Reason: fmt.Sprintf(format, a...), Class: class}
 }
 
 // CommandName is the specification's name for a command byte, for messages.
@@ -151,7 +187,7 @@ func (p *Policy) Check(cmd byte, params []byte, afterAssertion bool) error {
 			return refuse(cmd, "takes no parameters")
 		}
 		if !afterAssertion {
-			return refuse(cmd, "no allowed GetAssertion is in progress on this connection")
+			return refuseClass(cmd, ClassSequence, "no allowed GetAssertion is in progress on this connection")
 		}
 		return nil
 	case CmdMakeCredential:
@@ -161,7 +197,7 @@ func (p *Policy) Check(cmd byte, params []byte, afterAssertion bool) error {
 	case CmdClientPIN:
 		return p.checkClientPIN(params)
 	}
-	return refuse(cmd, "not an allowed command")
+	return refuseClass(cmd, ClassCommand, "not an allowed command")
 }
 
 // MakeCredential request keys, CTAP 2.1 section 6.1: 0x01 clientDataHash,
@@ -305,7 +341,7 @@ func (p *Policy) checkRP(cmd byte, what string, raw []byte) error {
 	}
 	// The allow-list holds no ID longer than maxRPID, so a longer one is not on it.
 	if !p.allowed(id) {
-		return refuse(cmd, "%s %q is not allow-listed", what, truncate(id))
+		return refuseClass(cmd, ClassRP, "%s %q is not allow-listed", what, truncate(id))
 	}
 	return nil
 }

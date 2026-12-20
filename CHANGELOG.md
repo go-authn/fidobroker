@@ -15,9 +15,10 @@ minor version).
 - CBOR: map keys must be in CTAP2 canonical order (CTAP 2.1 section 8: lower
   major type first, then shorter encoding, then bytewise).
 - Server: the GetNextAssertion series ends before the key is asked and is set
-  again only by a successful assertion answer; the log of shed connections and
-  of refused requests is held to one line per minute plus a count of the lines
-  it swallowed. A panic in a handler is not recovered: the process dies and the
+  again only by a successful assertion answer; the log of shed connections is
+  held to one line per minute plus a count, and refusals to one line per minute
+  for each command and reason class (closed sets, so the table is bounded), so
+  a refusal never hides a different one. A panic in a handler is not recovered: the process dies and the
   service manager restarts it (`CrashOnly`).
 - Windows install: refuses an empty `--allow`, and an executable that a
   non-administrator can write to (untested on a real host); go-mswin/svc

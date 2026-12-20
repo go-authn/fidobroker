@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -30,7 +31,10 @@ type Server struct {
 	Policy *Policy
 	// Backend talks to the key. Required.
 	Backend Backend
-	// Logf, when not nil, receives one line per refusal and per failure.
+	// Logf, when not nil, receives the refusals and failures. A refusal is
+	// written once per minute per command and reason class, the repeats being
+	// counted in the next line of their kind (or at shutdown); a pending count
+	// is lost if the process dies first.
 	Logf func(format string, args ...any)
 	// IdleTimeout closes a connection that sends no request for this long.
 	IdleTimeout time.Duration
@@ -77,7 +81,7 @@ type limit struct {
 
 // logLimited writes the line if its kind has not written one in the last
 // logWindow, and counts it otherwise. The first line after the window carries
-// the count of the ones it swallowed, so a burst of 500 surplus connections
+// the count of the ones it swallowed since the previous line of the kind, so a burst of 500 surplus connections
 // gives two lines, not 500.
 func (s *Server) logLimited(kind, format string, args ...any) {
 	s.init()
@@ -97,9 +101,25 @@ func (s *Server) logLimited(kind, format string, args ...any) {
 	l.since, l.suppressed = now, 0
 	s.limMu.Unlock()
 	if swallowed > 0 {
-		s.logf("%s: %d similar lines suppressed in the last %v", kind, swallowed, logWindow)
+		s.logf("%s: %d similar lines suppressed since the previous one", kind, swallowed)
 	}
 	s.logf(format, args...)
+}
+
+// refusalKey is the limiter kind of a refusal: the command's specification name
+// (one value, "unknown", for every byte the policy does not name) and the
+// refusal's reason class. Both come from closed sets fixed in this package,
+// never from client text, so the table has at most 14 x 4 entries.
+func refusalKey(err error) string {
+	var pe *PolicyError
+	if !errors.As(err, &pe) {
+		return "refused/other"
+	}
+	cmd := "unknown"
+	if name := CommandName(pe.Cmd); !strings.HasPrefix(name, "command ") {
+		cmd = name
+	}
+	return "refused/" + cmd + "/" + pe.Class.String()
 }
 
 // flushLimited summarises what the windows still hold, at shutdown.
@@ -233,7 +253,7 @@ func (s *Server) handle(c net.Conn) {
 		// that counts is the one runOnKey gives under the key.
 		after := s.owns(c)
 		if perr := s.Policy.Check(cmd, params, after); perr != nil {
-			s.logLimited("refused", "refused: %v", perr)
+			s.logLimited(refusalKey(perr), "refused: %v", perr)
 			s.disown(c)
 			if reply(c, StatusPolicy, []byte(perr.Error())) != nil {
 				return
@@ -274,7 +294,7 @@ func (s *Server) forward(c net.Conn, cmd byte, params []byte) (status byte, data
 		return 0, nil, false
 	}
 	if refusal != nil {
-		s.logLimited("refused", "refused: %v", refusal)
+		s.logLimited(refusalKey(refusal), "refused: %v", refusal)
 		return StatusPolicy, []byte(refusal.Error()), true
 	}
 	switch {
