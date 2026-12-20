@@ -603,29 +603,29 @@ func TestServerSeriesIsCheckedAgainUnderTheKey(t *testing.T) {
 	if st, _ := ask(t, a, CmdGetAssertion, ga); st != 0 {
 		t.Fatalf("A GA: %#x", st)
 	}
-	release := make(chan struct{})
-	entered := make(chan struct{}, 1)
-	r.be.fn = func(context.Context, byte, []byte) ([]byte, error) {
-		entered <- struct{}{}
-		<-release
-		return []byte{0xA0}, nil
-	}
-	if err := WriteFrame(b, append([]byte{CmdGetAssertion}, ga...)); err != nil {
-		t.Fatal(err)
-	}
-	<-entered // B holds the key
+	_ = b
+	calls := r.be.count()
+	// The test holds the key itself, so A's request passes the first look
+	// (A still owns the series) and then waits for the key.
+	r.srv.init()
+	r.srv.slot <- struct{}{}
 	if err := WriteFrame(a, []byte{CmdGetNextAssertion}); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(100 * time.Millisecond) // A has passed the first look and waits for the key
-	close(release)
+	time.Sleep(100 * time.Millisecond) // A waits for the key
+	// Another request used the key meanwhile: it ended A's series.
+	r.srv.setOwner(nil)
+	<-r.srv.slot
 	a.SetDeadline(time.Now().Add(5 * time.Second))
 	resp, err := ReadFrame(a, MaxFrame)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if resp[0] != StatusPolicy {
-		t.Fatalf("A's GNA after B took the key while it waited: %#x, want StatusPolicy", resp[0])
+		t.Fatalf("A's GNA after the series ended while it waited: %#x, want StatusPolicy", resp[0])
+	}
+	if got := r.be.count(); got != calls {
+		t.Fatalf("the refused GNA reached the key: %d calls, want %d", got, calls)
 	}
 }
 
