@@ -128,6 +128,84 @@ func TestErrKindIsClosed(t *testing.T) {
 	}
 }
 
+// Every refuseKind call of policy.go: its kind argument is a call to small or
+// subName (the closed tables), and its number is the number of sites the
+// behavioural test below drives. A new site fails here until it is added there.
+const refuseKindSites = 5
+
+func TestRefuseKindCallsUseClosedTables(t *testing.T) {
+	f, err := parser.ParseFile(token.NewFileSet(), "policy.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	ast.Inspect(f, func(x ast.Node) bool {
+		call, ok := x.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		if id, ok := call.Fun.(*ast.Ident); !ok || id.Name != "refuseKind" {
+			return true
+		}
+		n++
+		if len(call.Args) < 4 {
+			t.Errorf("refuseKind call with %d arguments", len(call.Args))
+			return true
+		}
+		if !constantString(call.Args[2]) {
+			t.Errorf("refuseKind format is not a constant string at %v", call.Pos())
+		}
+		kc, ok := call.Args[1].(*ast.CallExpr)
+		id, isID := ast.Expr(nil), false
+		if ok {
+			id, isID = kc.Fun.(*ast.Ident)
+		}
+		if !isID || (id.(*ast.Ident).Name != "small" && id.(*ast.Ident).Name != "subName") {
+			t.Errorf("refuseKind kind is not small(...) or subName(...) at %v: the key would follow the request", call.Pos())
+		}
+		return true
+	})
+	if n != refuseKindSites {
+		t.Fatalf("%d refuseKind calls, the behavioural test drives %d: add the new site to TestRefuseKindSitesAreBounded", n, refuseKindSites)
+	}
+}
+
+// Each refuseKind site, driven with thousands of distinct request values, makes
+// one key past its small domain.
+func TestRefuseKindSitesAreBounded(t *testing.T) {
+	p := testPolicy(t)
+	sites := []struct {
+		name string
+		cmd  byte
+		make func(v uint64) []byte
+	}{
+		{"getKeyAgreement carries key", CmdClientPIN, func(v uint64) []byte { r := pinKeyAgree(); r[v] = cu(1); return r.enc() }},
+		{"UvWithPermissions carries key", CmdClientPIN, func(v uint64) []byte { r := pinTokenReq(); r[v] = cu(1); return r.enc() }},
+		{"permissions", CmdClientPIN, func(v uint64) []byte { r := pinTokenReq(); r[cpPermissions] = cu(v); return r.enc() }},
+		{"subCommand", CmdClientPIN, func(v uint64) []byte { return req{1: cu(2), 2: cu(v)}.enc() }},
+		{"onlyKeys", CmdGetAssertion, func(v uint64) []byte { r := gaReq(); r[v] = cu(1); return r.enc() }},
+	}
+	if len(sites) != refuseKindSites {
+		t.Fatalf("%d sites driven, %d refuseKind calls", len(sites), refuseKindSites)
+	}
+	for _, s := range sites {
+		keys := map[string]bool{}
+		for _, base := range []uint64{0x100, 1 << 40, ^uint64(0) - 3000} {
+			for v := base; v < base+1000; v++ {
+				err := p.Check(s.cmd, s.make(v), false)
+				if err == nil {
+					t.Fatalf("%s: value %#x is not refused", s.name, v)
+				}
+				k, _ := refusalKey(err)
+				keys[k] = true
+			}
+		}
+		if len(keys) != 1 {
+			t.Errorf("%s: 3000 distinct values made %d keys, want 1", s.name, len(keys))
+		}
+	}
+}
+
 // An error that is not a refusal gets one key and a plain label, and does not
 // panic the limiter.
 func TestRefusalKeyOfAnotherError(t *testing.T) {

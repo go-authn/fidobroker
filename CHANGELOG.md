@@ -20,9 +20,18 @@ minor version).
   for each command and reason (the refusal's constant format string plus, where
   it prints a request value, a name from a fixed table: the ClientPIN
   subcommand, the decoder's error, a small key or mask, one bucket for the
-  rest; so the table is bounded), so a refusal never hides a different one. A panic in a
-  handler is not recovered: the process dies and the service manager restarts
-  it (`CrashOnly`).
+  rest; so the table is bounded), so refusals of different kinds do not hide
+  one another. Refusals still share one window when they have the same command,
+  message and kind, even for different relying party ids; when the command
+  byte is not a named one (all unnamed bytes share one bucket); and when their
+  value falls in an "other" bucket (a subcommand, key or mask outside the
+  table). A count appears only at the next line of the same kind or at
+  shutdown, and a pending count is lost on a crash: the log is not an audit
+  record. A panic in a handler is not recovered: the process dies and the
+  service manager restarts it (`CrashOnly`).
+- Tests: every `refuseKind` call site of `policy.go` is checked to take its kind
+  from a closed table and is driven with thousands of distinct values; a new
+  site without coverage fails.
 - Windows install: refuses an empty `--allow`, and an executable that a
   non-administrator can write to (untested on a real host); go-mswin/svc
   v0.2.0, recovery `CrashOnly`, stop/uninstall timeouts reported.
@@ -30,6 +39,11 @@ minor version).
   text, one line per failure, no SID and bounded length.
 - Tests never open a real security key.
 - README: untested list, policy limit on extensions and resident keys.
+- Untested on a real host (see the README, section Untested): creating and
+  starting the virtual account `NT SERVICE\fidobroker`; its access to the FIDO
+  HID device; running as a real Windows service; whether a virtual account can
+  identify the client process of another user; the install-path ACL check on
+  real files.
 
 ### Added
 - Default-deny CTAP2 policy: MakeCredential and GetAssertion for allow-listed

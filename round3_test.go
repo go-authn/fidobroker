@@ -71,7 +71,9 @@ func TestServerRefusalKeysStayBounded(t *testing.T) {
 	n := len(r.srv.limits)
 	r.srv.limMu.Unlock()
 	// 14 command keys (13 named, one "unknown") times the refuse call sites
-	// of policy.go, plus the shed line.
+	// of policy.go, plus the shed line. A refuseKind site adds a bounded set of
+	// kinds instead of one key; TestRefuseKindSitesAreBounded holds each one to
+	// its closed table, and this limit only guards the plain refuse sites.
 	sites := refuseCallSites(t)
 	if n > 14*sites+1 {
 		t.Fatalf("%d keys after a client sent 256 commands and 300 relying parties (limit %d)", n, 14*sites+1)
