@@ -599,6 +599,41 @@ func TestServerGetNextAssertionSeriesEndsWhenAnotherConnectionUsesTheKey(t *test
 	}
 }
 
+// A GetNextAssertion that passed the first look while A held the series is
+// refused under the key if another connection used the key while it waited.
+func TestServerSeriesIsCheckedAgainUnderTheKey(t *testing.T) {
+	r := start(t, nil)
+	a, b := r.conn(t), r.conn(t)
+	ga := gaReq().enc()
+	if st, _ := ask(t, a, CmdGetAssertion, ga); st != 0 {
+		t.Fatalf("A GA: %#x", st)
+	}
+	release := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	r.be.fn = func(context.Context, byte, []byte) ([]byte, error) {
+		entered <- struct{}{}
+		<-release
+		return []byte{0xA0}, nil
+	}
+	if err := WriteFrame(b, append([]byte{CmdGetAssertion}, ga...)); err != nil {
+		t.Fatal(err)
+	}
+	<-entered // B holds the key
+	if err := WriteFrame(a, []byte{CmdGetNextAssertion}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond) // A has passed the first look and waits for the key
+	close(release)
+	a.SetDeadline(time.Now().Add(5 * time.Second))
+	resp, err := ReadFrame(a, MaxFrame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp[0] != StatusPolicy {
+		t.Fatalf("A's GNA after B took the key while it waited: %#x, want StatusPolicy", resp[0])
+	}
+}
+
 // Waiting for the key gives up with the request's own deadline.
 func TestServerWaitForTheKeyHonoursTheRequestTimeout(t *testing.T) {
 	release := make(chan struct{})

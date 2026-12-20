@@ -46,7 +46,8 @@ type Server struct {
 	// whatever the key last did: both live on the Server, not on a connection.
 	initOnce sync.Once
 	slot     chan struct{} // one token: whoever holds it owns the key
-	owner    net.Conn      // the connection whose assertion series is open; slot holder only
+	ownerMu  sync.Mutex
+	owner    net.Conn // the connection whose assertion series is open
 }
 
 func (s *Server) init() {
@@ -158,18 +159,20 @@ func (s *Server) handle(c net.Conn) {
 		}
 		c.SetReadDeadline(time.Time{})
 		cmd, params := req[0], req[1:]
-		status, data, refusal, alive := s.forward(c, cmd, params)
-		if !alive {
-			return
-		}
-		if refusal != nil {
-			s.logf("refused: %v", refusal)
-			if reply(c, StatusPolicy, []byte(refusal.Error())) != nil {
+		// A first look, before the key is asked for: a request that is
+		// refused whatever the key's state never waits for it. The answer
+		// that counts is the one runOnKey gives under the key.
+		after := s.owns(c)
+		if perr := s.Policy.Check(cmd, params, after); perr != nil {
+			s.logf("refused: %v", perr)
+			s.disown(c)
+			if reply(c, StatusPolicy, []byte(perr.Error())) != nil {
 				return
 			}
 			continue
 		}
-		if reply(c, status, data) != nil {
+		status, data, alive := s.forward(c, cmd, params)
+		if !alive || reply(c, status, data) != nil {
 			return
 		}
 	}
@@ -179,7 +182,7 @@ func (s *Server) handle(c net.Conn) {
 // watches the connection: the protocol is strictly request then response, so
 // anything the peer sends meanwhile, or a close, cancels the request (the user
 // walked away) and alive comes back false.
-func (s *Server) forward(c net.Conn, cmd byte, params []byte) (status byte, data []byte, refusal error, alive bool) {
+func (s *Server) forward(c net.Conn, cmd byte, params []byte) (status byte, data []byte, alive bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), orDefault(s.RequestTimeout, DefaultRequestTimeout))
 	defer cancel()
 	gone := make(chan struct{})
@@ -199,24 +202,25 @@ func (s *Server) forward(c net.Conn, cmd byte, params []byte) (status byte, data
 	<-gone
 	c.SetReadDeadline(time.Time{})
 	if !alive {
-		return 0, nil, nil, false
+		return 0, nil, false
 	}
 	if refusal != nil {
-		return 0, nil, refusal, true
+		s.logf("refused: %v", refusal)
+		return StatusPolicy, []byte(refusal.Error()), true
 	}
 	switch {
 	case err == nil && len(out)+1 > MaxResponse:
 		s.logf("%s: response of %d bytes exceeds the limit", CommandName(cmd), len(out))
-		return StatusBroker, []byte("response too large"), nil, true
+		return StatusBroker, []byte("response too large"), true
 	case err == nil:
-		return byte(fido.StatusOK), out, nil, true
+		return byte(fido.StatusOK), out, true
 	}
 	var se *fido.StatusError
 	if errors.As(err, &se) {
-		return byte(se.Status), nil, nil, true
+		return byte(se.Status), nil, true
 	}
 	s.logf("%s: %v", CommandName(cmd), err)
-	return StatusBroker, []byte("authenticator unavailable"), nil, true
+	return StatusBroker, []byte("authenticator unavailable"), true
 }
 
 // runOnKey takes the key, asks the policy and, if it agrees, runs the request.
@@ -232,20 +236,40 @@ func (s *Server) runOnKey(ctx context.Context, c net.Conn, cmd byte, params []by
 		return nil, nil, errors.New("waiting for the key: " + ctx.Err().Error())
 	}
 	defer func() { <-s.slot }()
-	if perr := s.Policy.Check(cmd, params, s.owner == c); perr != nil {
+	if perr := s.Policy.Check(cmd, params, s.owns(c)); perr != nil {
 		// A refused request never reaches the key: only the refused
 		// connection's own series is ended.
-		if s.owner == c {
-			s.owner = nil
-		}
+		s.disown(c)
 		return nil, perr, nil
 	}
 	out, err = s.Backend.Do(ctx, cmd, params)
-	s.owner = nil
+	s.setOwner(nil)
 	if err == nil && (cmd == CmdGetAssertion || cmd == CmdGetNextAssertion) {
-		s.owner = c
+		s.setOwner(c)
 	}
 	return out, nil, err
+}
+
+// owns reports whether c's assertion was the key's last answer.
+func (s *Server) owns(c net.Conn) bool {
+	s.ownerMu.Lock()
+	defer s.ownerMu.Unlock()
+	return s.owner == c
+}
+
+// disown ends c's series, and only c's.
+func (s *Server) disown(c net.Conn) {
+	s.ownerMu.Lock()
+	defer s.ownerMu.Unlock()
+	if s.owner == c {
+		s.owner = nil
+	}
+}
+
+func (s *Server) setOwner(c net.Conn) {
+	s.ownerMu.Lock()
+	s.owner = c
+	s.ownerMu.Unlock()
 }
 
 func isTimeout(err error) bool {
