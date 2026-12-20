@@ -76,15 +76,38 @@ func TestMapDuplicateKeyIsNamed(t *testing.T) {
 	}
 }
 
-func TestMapKeysAreOrderedShorterEncodingFirst(t *testing.T) {
-	// 24 encodes in two bytes (18 18), -1 in one (20). Bytewise 18 18 sorts
-	// before 20, by length 20 comes first: CTAP2 canonical order is by length.
-	if err := Validate([]byte{0xa2, 0x20, 0x00, 0x18, 0x18, 0x00}); err != nil {
-		t.Fatalf("the shorter key first was refused: %v", err)
-	}
-	err := Validate([]byte{0xa2, 0x18, 0x18, 0x00, 0x20, 0x00})
-	if !errors.Is(err, ErrCBOR) || !strings.Contains(err.Error(), "canonical order") {
-		t.Fatalf("the longer key first: err = %v, want the order refusal", err)
+// CTAP 2.1 section 8 (Message Encoding), CTAP2 canonical CBOR encoding form:
+// "If the major types are different, the one with the lower value in numerical
+// order sorts earlier. If two keys have different lengths, the shorter one
+// sorts earlier; if two keys have the same length, the one with the lower value
+// in (byte-wise) lexical order sorts earlier."
+func TestMapKeysAreOrderedByMajorTypeThenLengthThenBytes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   []byte
+		ok   bool
+	}{
+		// 24 is major type 0 in two bytes (18 18); "" is major type 3 in one
+		// byte (60). Major type first: 24 sorts before "". Length alone would
+		// say the reverse.
+		{"unsigned 24 before the empty text", []byte{0xa2, 0x18, 0x18, 0x00, 0x60, 0x00}, true},
+		{"empty text before unsigned 24", []byte{0xa2, 0x60, 0x00, 0x18, 0x18, 0x00}, false},
+		// 24 (major 0) before -1 (major 1, one byte): major type again.
+		{"unsigned 24 before -1", []byte{0xa2, 0x18, 0x18, 0x00, 0x20, 0x00}, true},
+		{"-1 before unsigned 24", []byte{0xa2, 0x20, 0x00, 0x18, 0x18, 0x00}, false},
+		// Same major type: the shorter first, then bytewise.
+		{"1 before 24", []byte{0xa2, 0x01, 0x00, 0x18, 0x18, 0x00}, true},
+		{"24 before 1", []byte{0xa2, 0x18, 0x18, 0x00, 0x01, 0x00}, false},
+		{"1 before 2", []byte{0xa2, 0x01, 0x00, 0x02, 0x00}, true},
+		{"2 before 1", []byte{0xa2, 0x02, 0x00, 0x01, 0x00}, false},
+	} {
+		err := Validate(tc.in)
+		switch {
+		case tc.ok && err != nil:
+			t.Errorf("%s: refused: %v", tc.name, err)
+		case !tc.ok && (!errors.Is(err, ErrCBOR) || !strings.Contains(err.Error(), "canonical order")):
+			t.Errorf("%s: err = %v, want the order refusal", tc.name, err)
+		}
 	}
 }
 
@@ -164,15 +187,10 @@ func TestKeyBackendGivesUpWaitingWithoutRunning(t *testing.T) {
 
 func TestServerReturnsWhenTheFrameCannotBeRead(t *testing.T) {
 	// A frame that cannot be read ends the connection quietly. Without the
-	// guard the handler goes on with an empty request and panics, which the
-	// handler contains and logs: the log is where this test looks.
+	// guard the handler goes on with an empty request and panics: the test
+	// recovers it itself, the server does not.
 	logs := &logBuf{}
 	s := &Server{Policy: testPolicy(t), Backend: &fakeBackend{}, Logf: logs.logf}
-	defer func() {
-		if j := logs.joined(); strings.Contains(j, "panic") {
-			t.Errorf("a frame that cannot be read made the handler panic: %s", j)
-		}
-	}()
 	for name, raw := range map[string][]byte{
 		"zero length": {0, 0, 0, 0},
 		"huge length": {0xff, 0xff, 0xff, 0xff},

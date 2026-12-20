@@ -41,7 +41,8 @@ name is refused whatever its parameters).
 Requests are limited to 7609 bytes (the CTAPHID maximum message, `fido.MaxMessage`), and
 the CBOR is decoded by a strict canonical decoder (depth 8, 256 map pairs, 1024
 array items, no indefinite lengths, no duplicate keys, map keys in CTAP2
-canonical order (shorter encoding first, then bytewise), no trailing bytes) before
+canonical order (CTAP 2.1 section 8: lower major type first, then the shorter
+encoding, then bytewise), no trailing bytes) before
 the policy looks at it. The **original bytes** are forwarded, not a re-encoding.
 
 A refusal is answered with the vendor status 0xF0 (CTAP 8.2 reserves 0xF0 to
